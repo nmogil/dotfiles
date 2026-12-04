@@ -6,8 +6,14 @@
 # root as a trusted owner (DOTFILES_LEAF_TRUSTED_UID).
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-# Physical path: the installer refuses links above a binary it puts on root's PATH.
+# A physical path with no group/world-writable directory above it: the installer
+# refuses links and shared directories above a binary it puts on root's PATH. A
+# shared /tmp (as on CI runners) is, so use HOME there.
 TMP="$(cd -P "$(mktemp -d)" && pwd -P)"
+if perl -MFile::Basename -e 'my $d = dirname(shift); while (1) { my @s = lstat($d) or exit 0;
+    exit 0 if $s[2] & 022; last if $d eq "/"; $d = dirname($d) } exit 1' "$TMP"; then
+  rmdir "$TMP" && TMP="$(cd -P "$(mktemp -d "$HOME/.leaf-test.XXXXXX")" && pwd -P)"
+fi
 REAL_UID="$(id -u)"
 trap 'chmod -R u+w "$TMP" 2>/dev/null; rm -rf "$TMP"' EXIT
 pass=0; failn=0
@@ -89,9 +95,10 @@ fresh() {
   rm -rf "$HOMEDIR" "$LINKDIR" "$SYSBIN" "$LEAF_CALLS" "$TMP/rex-calls"
   mkdir -p "$HOMEDIR" "$LINKDIR" "$SYSBIN"; write_pins
 }
-# run <args...>: the installer under a PATH with only the stubs and /usr/bin:/bin.
+# run <args...>: the installer under a PATH with only the stubs and /usr/bin:/bin,
+# killed after 60 seconds so a hang fails the test instead of the suite.
 run() {
-  (cd "$TMP" && env -i HOME="$HOMEDIR" PATH="${STUB_PATH:-$STUB}:/usr/bin:/bin" \
+  (cd "$TMP" && perl -e 'alarm shift @ARGV; exec @ARGV or die "exec: $!\n"' 60 env -i HOME="$HOMEDIR" PATH="${STUB_PATH:-$STUB}:/usr/bin:/bin" \
     STUB_OS="${STUB_OS:-Linux}" STUB_ARCH="${STUB_ARCH:-x86_64}" STUB_UID="${STUB_UID:-1000}" \
     STUB_LEAF_REX_FAIL="${STUB_LEAF_REX_FAIL:-}" REX_BIN="${TEST_REX_BIN-$REXSTUB}" \
     DOTFILES_LEAF_LINK_DIR="$LINKDIR" DOTFILES_LEAF_DEFAULT_PATH="${TEST_DEFAULT_PATH:-$LINKDIR:$SYSBIN}" \
@@ -129,12 +136,12 @@ fresh; run --force
 
 # --- Linux: fresh machine ----------------------------------------------------
 fresh; run
-[ "$RC" = 0 ] && has "would install leaf 9.9.9" && has "sudo install -m 0755 -o root -g root $DST $LINKDIR/leaf" \
-  && ! has "ln -s" && [ -z "$(home_files)" ] \
-  && [ -z "$(ls -A "$LINKDIR")" ] && ok "Linux dry-run (default) reports the install and the PATH link, writes nothing" \
-  || bad "Linux dry-run (default) reports the install and the PATH link, writes nothing"
+[ "$RC" = 0 ] && has "would install leaf 9.9.9" && has "Rex remote panes" && ! has "sudo" && ! has "ln -s" \
+  && [ -z "$(home_files)" ] && [ -z "$(ls -A "$LINKDIR")" ] \
+  && ok "Linux dry-run (default) as a non-root user reports the install and the PATH caveat, writes nothing" \
+  || bad "Linux dry-run (default) as a non-root user reports the install and the PATH caveat, writes nothing"
 fresh; STUB_UID=0 run
-[ "$RC" = 0 ] && has "would link $LINKDIR/leaf -> $DST once it is installed" && [ -z "$(ls -A "$LINKDIR")" ] \
+[ "$RC" = 0 ] && has "would link $LINKDIR/leaf -> $DST" && [ -z "$(ls -A "$LINKDIR")" ] \
   && ok "Linux dry-run as root reports the link it would make" || bad "Linux dry-run as root reports the link it would make"
 fresh; run --check
 [ "$RC" = 3 ] && has "not installed" && [ -z "$(home_files)" ] \
@@ -146,7 +153,7 @@ if [ "$RC" = 0 ] && has "installed leaf 9.9.9" && [ -f "$DST" ] && [ ! -L "$DST"
 ./.local/bin/leaf" ] && [ -L "$LINKDIR/leaf" ] && [ "$(readlink "$LINKDIR/leaf")" = "$DST" ] && has "linked $LINKDIR/leaf"; then
   ok "Linux --apply as root installs the pinned binary and links it onto the default PATH"
 else bad "Linux --apply as root installs the pinned binary and links it onto the default PATH"; fi
-run --check
+STUB_UID=0 run --check
 [ "$RC" = 0 ] && has "matches the pinned 9.9.9 build" && has "default PATH" \
   && ok "Linux --check passes after install (binary + default PATH)" || bad "Linux --check passes after install (binary + default PATH)"
 mv "$REL/leaf-x86_64-unknown-linux-gnu.tar.gz" "$REL/away" || die mv
@@ -158,27 +165,28 @@ mv "$REL/away" "$REL/leaf-x86_64-unknown-linux-gnu.tar.gz" || die mv
 leaf_ran && bad "Linux never runs leaf" || ok "Linux never runs leaf"
 
 # --- Linux: the default PATH -----------------------------------------------------
-INSTALL_HINT="sudo install -m 0755 -o root -g root $DST $LINKDIR/leaf"
 fresh; run --apply
-[ "$RC" = 1 ] && [ "$(sha "$DST")" = "$LINUX_BINARY_SHA" ] && [ -z "$(ls -A "$LINKDIR")" ] \
-  && has "not root" && has "$INSTALL_HINT" && has "$LINUX_BINARY_SHA" && has "cargo" && ! has "ln -s" \
-  && ok "Linux --apply as a non-root user installs the binary and recommends a verified root-owned copy, never a symlink" \
-  || bad "Linux --apply as a non-root user installs the binary and recommends a verified root-owned copy, never a symlink"
+[ "$RC" = 0 ] && [ "$(sha "$DST")" = "$LINUX_BINARY_SHA" ] && [ -z "$(ls -A "$LINKDIR")" ] \
+  && has "not root" && has "Rex remote panes" && ! has "sudo" && ! has "ln -s" \
+  && ok "Linux --apply as a non-root user installs to ~/.local/bin, says remote panes need the default PATH, no sudo recipe" \
+  || bad "Linux --apply as a non-root user installs to ~/.local/bin, says remote panes need the default PATH, no sudo recipe"
 run --check
-[ "$RC" = 1 ] && has "not on the default PATH" && has "cargo" \
-  && ok "Linux --check fails when leaf does not resolve on the default PATH" \
-  || bad "Linux --check fails when leaf does not resolve on the default PATH"
-cp -p "$DST" "$LINKDIR/leaf" && chmod 755 "$LINKDIR/leaf"
-run --check
-[ "$RC" = 0 ] && has "root-owned copy of the pinned 9.9.9 build" \
-  && ok "Linux --check accepts a root-owned, verified copy on the default PATH" \
-  || bad "Linux --check accepts a root-owned, verified copy on the default PATH"
-chmod 775 "$LINKDIR/leaf"; run --check
-[ "$RC" = 1 ] && has "not $DST or a root-owned copy" && ok "Linux --check refuses a group-writable copy on the default PATH" \
-  || bad "Linux --check refuses a group-writable copy on the default PATH"
-chmod 755 "$LINKDIR/leaf"; printf 'tampered\n' >> "$LINKDIR/leaf"; run --check
-[ "$RC" = 1 ] && has "not $DST or a root-owned copy" && ok "Linux --check refuses a copy on the default PATH that isn't the pinned build" \
-  || bad "Linux --check refuses a copy on the default PATH that isn't the pinned build"
+[ "$RC" = 0 ] && has "Rex remote panes" && ! has "sudo" \
+  && ok "Linux --check as a non-root user reports the PATH caveat without failing" \
+  || bad "Linux --check as a non-root user reports the PATH caveat without failing"
+cp -p "$DST" "$LINKDIR/leaf"
+STUB_UID=0 run --check
+[ "$RC" = 1 ] && has "not a direct link to $DST" && ok "Linux --check refuses a copy on the default PATH, even of the pinned build" \
+  || bad "Linux --check refuses a copy on the default PATH, even of the pinned build"
+rm -f "$LINKDIR/leaf"; (cd "$LINKDIR" && ln -s "../home/.local/bin/leaf" leaf)
+STUB_UID=0 run --check
+[ "$RC" = 1 ] && has "not a direct link to $DST" && ok "Linux --check refuses a relative link to ~/.local/bin/leaf" \
+  || bad "Linux --check refuses a relative link to ~/.local/bin/leaf"
+rm -f "$LINKDIR/leaf"; ln -s "$DST" "$TMP/mid"; ln -s "$TMP/mid" "$LINKDIR/leaf"
+STUB_UID=0 run --check
+[ "$RC" = 1 ] && has "not a direct link to $DST" && ok "Linux --check refuses a link through an intermediate link" \
+  || bad "Linux --check refuses a link through an intermediate link"
+rm -f "$LINKDIR/leaf" "$TMP/mid"
 fresh; TEST_TRUSTED_UID="" STUB_UID=0 run --apply
 [ "$RC" = 1 ] && [ -f "$DST" ] && [ -z "$(ls -A "$LINKDIR")" ] && has "not root-owned" \
   && ok "Linux --apply as root won't link a binary that root doesn't own onto the default PATH" \
@@ -188,27 +196,34 @@ STUB_UID=0 run --apply
 [ "$RC" = 1 ] && [ -f "$DST" ] && [ -z "$(ls -A "$LINKDIR")" ] && has "not root-owned" \
   && ok "Linux --apply as root won't link a binary in a group-writable directory onto the default PATH" \
   || bad "Linux --apply as root won't link a binary in a group-writable directory onto the default PATH"
+fresh; chmod 777 "$LINKDIR"; STUB_UID=0 run --apply
+[ "$RC" = 1 ] && [ -z "$(ls -A "$LINKDIR")" ] && has "not root-owned" \
+  && ok "Linux --apply as root won't link into a world-writable /usr/local/bin" \
+  || bad "Linux --apply as root won't link into a world-writable /usr/local/bin"
+chmod 755 "$LINKDIR"
 fresh; STUB_UID=0 run --apply; chmod 777 "$HOMEDIR/.local"
-run --check
-[ "$RC" = 1 ] && has "not root-owned" && ok "Linux --check flags a default-PATH link whose target became writable by others" \
-  || bad "Linux --check flags a default-PATH link whose target became writable by others"
+STUB_UID=0 run --check
+[ "$RC" = 1 ] && has "not a direct link to $DST" && ok "Linux --check flags the link once a directory above its target is writable by others" \
+  || bad "Linux --check flags the link once a directory above its target is writable by others"
 chmod 755 "$HOMEDIR/.local"
 fresh; STUB_UID=0 run --apply; rm -f "$LINKDIR/leaf"; ln -s "$DST" "$SYSBIN/leaf"
-run --check
-[ "$RC" = 0 ] && has "$SYSBIN/leaf" && ok "Linux --check accepts any default-PATH entry that is ~/.local/bin/leaf" \
-  || bad "Linux --check accepts any default-PATH entry that is ~/.local/bin/leaf"
-ln -s "$TMP/nowhere" "$LINKDIR/leaf"; run --check
-[ "$RC" = 0 ] && has "$SYSBIN/leaf" && ok "Linux --check skips a dangling link the way sh's command -v does" \
+STUB_UID=0 run --check
+[ "$RC" = 1 ] && has "$SYSBIN/leaf" && ok "Linux --check accepts only /usr/local/bin/leaf, not a link elsewhere on the default PATH" \
+  || bad "Linux --check accepts only /usr/local/bin/leaf, not a link elsewhere on the default PATH"
+rm -f "$SYSBIN/leaf"; ln -s "$TMP/nowhere" "$LINKDIR/leaf"
+STUB_UID=0 run --check
+[ "$RC" = 1 ] && has "not on the default PATH" && ok "Linux --check skips a dangling link the way sh's command -v does" \
   || bad "Linux --check skips a dangling link the way sh's command -v does"
-rm -f "$LINKDIR/leaf"; ln -s "$LINKDIR/leaf2" "$LINKDIR/leaf"; ln -s "$LINKDIR/leaf" "$LINKDIR/leaf2"; run --check
-[ "$RC" = 0 ] && has "$SYSBIN/leaf" && ok "Linux --check gets past a symlink cycle on the default PATH (no hang)" \
+rm -f "$LINKDIR/leaf"; ln -s "$LINKDIR/leaf2" "$LINKDIR/leaf"; ln -s "$LINKDIR/leaf" "$LINKDIR/leaf2"
+STUB_UID=0 run --check
+[ "$RC" = 1 ] && has "not on the default PATH" && ok "Linux --check gets past a symlink cycle on the default PATH (no hang)" \
   || bad "Linux --check gets past a symlink cycle on the default PATH (no hang)"
-rm -f "$SYSBIN/leaf"; STUB_UID=0 run --apply
+STUB_UID=0 run --apply
 [ "$RC" = 1 ] && [ "$(readlink "$LINKDIR/leaf")" = "$LINKDIR/leaf2" ] && ! has "linked" \
   && ok "Linux --apply never replaces a broken link at /usr/local/bin/leaf" \
   || bad "Linux --apply never replaces a broken link at /usr/local/bin/leaf"
 fresh; STUB_UID=0 run --apply; rm -f "$LINKDIR/leaf"; mkdir "$LINKDIR/leaf"
-run --check
+STUB_UID=0 run --check
 [ "$RC" = 1 ] && has "not on the default PATH" && ok "Linux --check does not count a directory named leaf" \
   || bad "Linux --check does not count a directory named leaf"
 STUB_UID=0 run --apply
@@ -222,16 +237,33 @@ fresh; TEST_DEFAULT_PATH="$SYSBIN" STUB_UID=0 run --apply
 fresh; mkdir -p "$TMP/elsewhere"; printf '#!/bin/sh\n' > "$TMP/elsewhere/leaf"; chmod 755 "$TMP/elsewhere/leaf"
 ln -s "$TMP/elsewhere/leaf" "$LINKDIR/leaf"
 STUB_UID=0 run --apply
-[ "$RC" = 1 ] && has "not $DST" && [ "$(readlink "$LINKDIR/leaf")" = "$TMP/elsewhere/leaf" ] \
+[ "$RC" = 1 ] && has "not a direct link to $DST" && [ "$(readlink "$LINKDIR/leaf")" = "$TMP/elsewhere/leaf" ] \
   && ok "Linux --apply leaves a default-PATH leaf that is not ours alone and fails" \
   || bad "Linux --apply leaves a default-PATH leaf that is not ours alone and fails"
-run --check
-[ "$RC" = 1 ] && has "not $DST" && ok "Linux --check flags a default-PATH leaf that is not ours" \
-  || bad "Linux --check flags a default-PATH leaf that is not ours"
 fresh; printf 'copy\n' > "$LINKDIR/leaf"; chmod 755 "$LINKDIR/leaf"
 STUB_UID=0 run --apply --force
 [ "$RC" = 1 ] && [ "$(cat "$LINKDIR/leaf")" = copy ] && ok "Linux --apply --force never overwrites a file on the default PATH" \
   || bad "Linux --apply --force never overwrites a file on the default PATH"
+
+# --- PATH order: one lookup, one rule, for the shadow check and the Linux check ----
+fresh; STUB_UID=0 run --apply
+STUB_PATH="$STUB:$LINKDIR:$HOMEDIR/.local/bin" STUB_UID=0 run --check
+[ "$RC" = 0 ] && ! has "shadows" && ok "Linux --check accepts root's link when /usr/local/bin precedes ~/.local/bin on PATH" \
+  || bad "Linux --check accepts root's link when /usr/local/bin precedes ~/.local/bin on PATH"
+STUB_PATH="$STUB:$LINKDIR" STUB_UID=0 run --check
+[ "$RC" = 0 ] && ! has "shadows" && ok "Linux --check accepts root's link when ~/.local/bin is absent from PATH" \
+  || bad "Linux --check accepts root's link when ~/.local/bin is absent from PATH"
+rm -f "$LINKDIR/leaf"; (cd "$LINKDIR" && ln -s "../home/.local/bin/leaf" leaf)
+STUB_PATH="$STUB:$LINKDIR:$HOMEDIR/.local/bin" STUB_UID=0 run --check
+[ "$RC" = 1 ] && has "shadows" && ok "Linux --check: a link of another shape ahead of ~/.local/bin on PATH shadows it" \
+  || bad "Linux --check: a link of another shape ahead of ~/.local/bin on PATH shadows it"
+fresh; STUB_OS=Darwin STUB_ARCH=arm64 run --apply; ln -s "$DST" "$LINKDIR/leaf"
+STUB_PATH="$STUB:$LINKDIR:$HOMEDIR/.local/bin" mac --check
+[ "$RC" = 1 ] && has "shadows" && ok "macOS --check: a /usr/local/bin link ahead of ~/.local/bin on PATH shadows it (Linux-root shape only)" \
+  || bad "macOS --check: a /usr/local/bin link ahead of ~/.local/bin on PATH shadows it (Linux-root shape only)"
+STUB_PATH="$STUB" mac --check
+[ "$RC" = 0 ] && ! has "shadows" && ok "macOS --check passes when ~/.local/bin is absent from PATH and nothing shadows it" \
+  || bad "macOS --check passes when ~/.local/bin is absent from PATH and nothing shadows it"
 
 # --- Linux: verification failures install nothing ----------------------------
 fresh; write_pins "$(printf '0%.0s' $(seq 1 64))"
@@ -405,6 +437,23 @@ if [ "$REAL_UID" != 0 ]; then
   chmod 644 "$CONFIG"
 fi
 preflight "plugins is a file" p_plugin_dir_is_file
+
+# Non-regular init.lua: refused before anything opens it (a FIFO would block).
+for kind in fifo directory; do
+  fresh; mkdir -p "$HOMEDIR/.config/rex"
+  if [ "$kind" = fifo ]; then mkfifo "$CONFIG" || die mkfifo; else mkdir "$CONFIG" || die mkdir; fi
+  mac --apply
+  [ "$RC" = 1 ] && ! leaf_ran && has "not a regular file" \
+    && ok "macOS --apply refuses an init.lua that is a $kind, without opening it" \
+    || bad "macOS --apply refuses an init.lua that is a $kind, without opening it"
+  mac --check
+  [ "$RC" = 1 ] && has "not a regular file" && ok "macOS --check fails on an init.lua that is a $kind" \
+    || bad "macOS --check fails on an init.lua that is a $kind"
+  perl -e 'alarm shift @ARGV; exec @ARGV' 20 perl "$ROOT/scripts/lib/leaf-rex-block.pl" classify "$CONFIG" "$HOMEDIR/.config/rex" "$HOMEDIR" > "$OUT" 2>&1
+  RC=$?
+  [ "$RC" = 13 ] && ok "the classifier reports a $kind as unreadable (13), never as having no marker" \
+    || bad "the classifier reports a $kind as unreadable (13), never as having no marker (got $RC)"
+done
 fresh; mac --apply
 [ "$RC" = 0 ] && [ "$(sha "$DST")" = "$MAC_BINARY_SHA" ] && ! leaf_ran && has "./dot rex config --apply" && [ ! -e "$CONFIG" ] \
   && ok "macOS --apply skips leaf rex install until the dotfiles Rex config exists" \

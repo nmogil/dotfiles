@@ -28,7 +28,10 @@ path, after a verified backup to `~/.local/state/dotfiles/leaf-backups/`. A
 binary that already matches is left alone (no download). A different binary
 is left alone unless you pass `--force`. Symlinks and directories at
 `~/.local/bin/leaf` are refused. `--check` also flags another `leaf` ahead of
-`~/.local/bin/leaf` on PATH. `release.pins` is read as data, never sourced.
+`~/.local/bin/leaf` on PATH, using the same lookup and the same rule as the
+Linux default-PATH check below: the first `leaf` that `sh`'s `command -v`
+finds must be `~/.local/bin/leaf` itself or, on Linux, root's
+`/usr/local/bin/leaf` link. `release.pins` is read as data, never sourced.
 Checks never run the binary.
 
 The release has no GitHub attestation, so the pins are the trust anchor. The
@@ -52,7 +55,8 @@ empty. So `--apply` refuses to run it, with a message and exit 1, when:
 
 - the block is malformed (a lone or repeated marker, or anything but the exact
   block): fix it with `./dot rex config` first;
-- `init.lua` is unreadable or not valid UTF-8;
+- `init.lua` is not a regular file (a FIFO, directory, or device is refused
+  before anything opens it), is unreadable, or is not valid UTF-8;
 - the config directory, `plugins/`, `plugins/leaf/`, `init.lua` or the plugin
   file is a symlink, or one of the directories isn't a directory;
 - `init.lua` or the plugin file has another hard link.
@@ -76,30 +80,30 @@ the VPS, and root's PATH there does not include `~/.local/bin`.
 
 So on Linux `leaf` must resolve on the default PATH
 (`/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`). The check
-runs the same lookup (`/bin/sh -c 'command -v leaf'` with only that PATH),
-so it skips directories, dangling links and link cycles just as the bootstrap
-does. The default PATH is root's too, so whatever it finds must be writable by
-root alone:
+runs the same lookup (`/bin/sh -c 'command -v leaf'` with only that PATH), so
+it skips directories, dangling links and link cycles just as the bootstrap
+does. The default PATH is root's too, so exactly one shape is accepted:
 
-- It passes when the result is the same file as `~/.local/bin/leaf` (compared
-  with `-ef`, not by following links by hand) and that file and every directory
-  above it are root-owned and not group- or world-writable (a root-owned
-  sticky directory like `/tmp` is allowed above it). It also passes for a
-  root-owned, root-only copy whose SHA-256 matches the pin.
-- As root, `--apply` makes `/usr/local/bin/leaf` a symlink to
-  `~/.local/bin/leaf` when nothing resolves and that binary passes the
-  ownership test. `symlink(2)` refuses if anything is already there, even a
-  directory or a broken link, so nothing is replaced and no link lands inside a
-  directory. It then re-runs the lookup and fails if `leaf` still doesn't
-  resolve to the binary.
-- As another user, `--apply` installs the binary, then fails and prints the
-  command for a separately verified root-owned copy:
-  `sudo install -m 0755 -o root -g root ~/.local/bin/leaf /usr/local/bin/leaf
-  && sha256sum /usr/local/bin/leaf` (compare with the pin). It never suggests
-  a symlink to a user-writable binary. That copy doesn't follow upgrades:
-  repeat the command after bumping the pin.
-- A `leaf` on the default PATH that is neither is reported and left alone.
-- `--check` fails when `leaf` doesn't resolve on the default PATH.
+- `/usr/local/bin/leaf` is a direct symlink whose link text is exactly the
+  absolute path of `~/.local/bin/leaf` (no relative text, no intermediate
+  link);
+- `~/.local/bin/leaf` is a regular file whose SHA-256 matches the pin;
+- that file, `/usr/local/bin`, and every directory above either are
+  root-owned, not group- or world-writable, and not links.
+
+Anything else on the default PATH, including a copy of the pinned build, is
+reported and left alone.
+
+- As root, `--apply` creates that link when nothing resolves and the paths
+  pass the ownership test. `symlink(2)` refuses if anything is already
+  there, even a directory or a broken link, so nothing is replaced and no
+  link lands inside a directory. It then re-runs the lookup and fails if
+  `leaf` still doesn't resolve to the binary. `--check` fails when `leaf`
+  doesn't resolve, or resolves to anything but that link.
+- As another user, `--apply` installs to `~/.local/bin` and says that Rex
+  remote panes on this host need `leaf` on the default PATH. It puts nothing
+  there and suggests no `sudo` command; `--check` reports the same caveat
+  without failing.
 
 `setup-linux.sh` offers this step. Upstream also publishes Intel macOS and
 Linux arm64 builds; they are not pinned here.
@@ -135,21 +139,27 @@ plugin and `bin` lines name this machine's paths. So `./dot rex config`
   once, at the very end of the file: the `dofile` path must be
   `<config dir>/plugins/leaf/init.lua` and `bin` must be
   `~/.local/bin/leaf`, both quoted with Leaf's own escaping (only `\` and
-  `"` escaped). Only the plugin hash and the `-- open:` text may vary, and
-  `plugins/`, `plugins/leaf/` and the plugin file must not be links. Anything
-  else counts as drift: another path or binary, an escape Leaf never writes, a
+  `"` escaped). Only the plugin hash and the `-- open:` text may vary.
+  Anything else counts as drift: another path or binary, an escape Leaf never writes, a
   stray, repeated, or unterminated marker, an extra or missing line, a
   carriage return (Lua ends a comment there too), text after the block, or a
-  file that isn't valid UTF-8. Drift is never evaluated: `--check` stops
-  before Rex loads the live file, and `--apply --force` replaces the whole
+  file that isn't valid UTF-8. `--apply --force` then replaces the whole
   file, block included, after backing it up; run `./dot leaf --apply`
   afterwards to add the block again.
-- Before installing, `--apply` validates the staged config with the block
-  pointed at the staged copy of the plugin, not the live file.
+- The block is machine-local and not the dotfiles' to validate. Rex's
+  validator only ever sees the repo-managed files: `--check` and `--apply`
+  run `rex config check` on a private temporary copy of the config directory
+  holding the repo's `init.lua` without the block, the repo's other files,
+  and no `plugins/leaf/`. Nothing in `./dot rex config`, `./dot update`
+  (including `--dry-run`), or `./dot doctor` loads Leaf's plugin or runs the
+  `leaf` binary. Apply appends the preserved block only after validation
+  passes.
 - Concurrent Leaf rewrites during `--apply` are not supported. Apply takes one
-  snapshot of `init.lua` (or of its absence) and refuses to replace the file if
-  it changed in the meantime ("changed while applying … Rerun"); nothing is
-  installed, and Leaf's write is kept.
+  snapshot of `init.lua` (or of its absence) and checks it again just before
+  replacing the file ("changed while applying … Rerun"). That is best-effort
+  detection, not a guarantee: a write that lands between the last check and
+  the rename can still be lost (the backup under
+  `~/.local/state/dotfiles/rex-backups/` has the previous file).
 - If a new Leaf release changes the block's shape, the config shows as drift
   until `scripts/lib/leaf-rex-block.pl` learns the new shape. That file is the
   one classifier for both `./dot rex config` and `./dot leaf`.
