@@ -21,6 +21,7 @@ and dispatches to them.
 | tmux | `.tmux.conf` |
 | Hunk / Ghostty | `config/hunk/config.toml`, `config/ghostty/config` |
 | Rex image paste | `config/rex/` + `scripts/setup-rex-config.sh` (Mac only; pinned MIT plugin; see `docs/rex-image-paste.md`) |
+| Leaf's block in the live Rex `init.lua` (machine-local: kept, not drift) | `scripts/lib/leaf-rex-block.pl` (exact bytes `leaf rex install` writes; shared by `scripts/setup-rex-config.sh` and `scripts/setup-leaf.sh`; see `docs/leaf.md`) |
 | macOS setup steps | `setup.sh` |
 | Linux setup steps | `setup-linux.sh` |
 | Repo cloning | `clone-repos.sh` (list lives in gitignored `repos.txt`) |
@@ -41,6 +42,7 @@ and dispatches to them.
 | Pi subagents/model routing | scaffold `agent/{agents,skills/subagent-routing}` + `scripts/setup-pi-subagents.sh` |
 | Pi questions shown as blocked in Rex (package minimums, live check) | `PACKAGE_MINIMUMS` in `scripts/sync-pi-config.py` + `scripts/rex-status-smoke.py` (`./dot rex status-smoke`; see `docs/pi-rex-status.md`) |
 | rexboard (agent attention board) | `Brewfile` (Mac) + `config/rexboard/release.pins` + `scripts/setup-rexboard.sh` (Linux: pinned, checksum-verified; see `docs/rexboard.md`) |
+| Leaf (document/diff reader + Rex palette plugin) | `config/leaf/release.pins` + `scripts/setup-leaf.sh` (Mac + Linux: pinned, checksum-verified, not Homebrew; Linux default-PATH link; see `docs/leaf.md`) |
 | Rex server upgrades (restart only when no agent is busy; lists resume commands) | `scripts/rex-safe-upgrade.py` + `templates/pi-rex/` + `scripts/setup-rex-safe-upgrade.sh` (see `docs/rex-safe-upgrade.md`) |
 | Memory compiler capture hooks | `scripts/setup-claude-memory-hooks.sh` (opt-in; Pi side lives in the scaffold; see `docs/claude-memory-compiler.md`) |
 | Future chezmoi migration | `docs/chezmoi-plan.md` (not applied yet) |
@@ -86,7 +88,8 @@ Package manifests under `packages/` are documentation + input for
 bash -n dot scripts/doctor.sh scripts/setup-herdr-config.sh scripts/setup-hermes-config.sh \
   scripts/setup-pi-agent.sh \
   scripts/setup-pi-profiles.sh scripts/setup-pi-subagents.sh scripts/setup-claude-memory-hooks.sh \
-  scripts/setup-rex-safe-upgrade.sh scripts/setup-rex-config.sh scripts/setup-rexboard.sh scripts/update.sh \
+  scripts/setup-rex-safe-upgrade.sh scripts/setup-rex-config.sh scripts/setup-rexboard.sh scripts/setup-leaf.sh \
+  scripts/update.sh \
   setup.sh setup-linux.sh clone-repos.sh \
   harden-vps.sh setup-obsidian-sync.sh   # syntax-check shell scripts
 bash scripts/tests/local-env.test.sh
@@ -96,8 +99,9 @@ bash scripts/tests/agent-configs.test.sh      # local override + portable defaul
 bash scripts/tests/pi-profiles.test.sh     # profile isolation + idempotence
 bash scripts/tests/claude-hooks.test.sh    # Claude memory-hook merge + idempotence
 python3 scripts/tests/rex-safe-upgrade.test.py  # Rex upgrade planning + installer
-python3 scripts/tests/rex-config.test.py   # Mac Rex image-paste installer + conflict/backup checks
+python3 scripts/tests/rex-config.test.py   # Mac Rex image-paste installer + conflict/backup checks + Leaf block
 bash scripts/tests/rexboard.test.sh        # rexboard installer: pins, checksums, Homebrew path
+bash scripts/tests/leaf.test.sh            # Leaf installer: pins, checksums, Linux PATH link, Mac leaf rex install
 node scripts/tests/rex-pane-session.test.mjs     # Pi pane recorder
 python3 scripts/tests/rex-status-smoke.test.py   # Rex status live check (fake rex)
 ./dot doctor                              # read-only health check

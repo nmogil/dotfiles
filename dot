@@ -75,6 +75,10 @@ Usage: ./dot <command> [args]
   rexboard [flags]     Install/check rexboard (Mac: Homebrew; Linux: pinned,
                        checksum-verified release; --apply/--check/--dry-run;
                        see docs/rexboard.md)
+  leaf [flags]         Install/check Leaf (pinned, checksum-verified release on
+                       Mac + Linux; Mac: adds it to Rex's palette; Linux: links
+                       it onto the default PATH; --apply/--check/--dry-run;
+                       see docs/leaf.md)
   rex upgrade [args]   Restart Rex onto the installed version and resume agents
                        (no args: show the plan only; 'run' to do it)
   rex status-smoke     Live check: Rex shows Pi as blocked on ask_user_question
@@ -342,6 +346,7 @@ case "$cmd" in
       *) echo "dot: rex needs 'install', 'upgrade', 'config', or 'status-smoke'" >&2; usage; exit 1 ;;
     esac ;;
   rexboard) run scripts/setup-rexboard.sh "$@" ;;
+  leaf) run scripts/setup-leaf.sh "$@" ;;
   chezmoi) chezmoi_wrap "$@" ;;
   *) echo "dot: unknown command: $cmd" >&2; usage; exit 1 ;;
 esac

@@ -2,6 +2,10 @@
 # Opt-in Mac Rex config installer. Never restarts Rex or touches agent sessions.
 # The source and destination trees must be trusted and not modified while this
 # runs (see docs/rex-image-paste.md); symlinks inside them are refused.
+# Leaf's managed block at the end of the live init.lua is machine-local: it is
+# left out of the comparison and kept on apply (scripts/lib/leaf-rex-block.pl
+# decides what counts; see docs/leaf.md). Rex validation only ever sees the
+# repo-managed files: never Leaf's block, its plugin, or the leaf binary.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SOURCE="$ROOT/config/rex"
@@ -28,6 +32,16 @@ for arg in "$@"; do
 done
 
 lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+
+LEAF_LIB="$ROOT/scripts/lib/leaf-rex-block.pl"
+STAGE='' PARTIAL='' LEAF_MERGED='' LIVE_SNAPSHOT=''
+cleanup() {
+  [ -z "$STAGE" ] || rm -rf "$STAGE"
+  [ -z "$PARTIAL" ] || rm -f "$PARTIAL"
+  [ -z "$LEAF_MERGED" ] || rm -f "$LEAF_MERGED"
+  [ -z "$LIVE_SNAPSHOT" ] || rm -f "$LIVE_SNAPSHOT"
+}
+trap cleanup EXIT
 
 # Reserved destination names: the machine-local transfer allowlist is never installed
 # or overwritten, whether it would arrive from the overlay or as the config file itself.
@@ -120,6 +134,61 @@ for relative in "${rels[@]}"; do
     directory="$(dirname "$directory")"
   done
 done
+config_target="$DEST/$CONFIG_NAME"
+REPO_INIT="${srcs[0]}"
+# Apply decides everything about init.lua from one snapshot of it (or of its
+# absence) and refuses to replace it if it no longer matches: Leaf rewrites it
+# whenever it opens something. Dry-run and check write nothing, not even temp files.
+LIVE_EXISTED=0
+leaf_source="$config_target"
+if [ "$MODE" = apply ]; then
+  LIVE_SNAPSHOT="$(mktemp "${TMPDIR:-/tmp}/rex-config-live.XXXXXX")"
+  leaf_source="$LIVE_SNAPSHOT"
+  if [ -f "$config_target" ] && [ ! -L "$config_target" ]; then
+    cp "$config_target" "$LIVE_SNAPSHOT"
+    LIVE_EXISTED=1
+  fi
+fi
+# live_unchanged: init.lua is still exactly the snapshot (or still absent).
+live_unchanged() {
+  if [ "$LIVE_EXISTED" = 1 ]; then
+    [ -f "$config_target" ] && [ ! -L "$config_target" ] && cmp -s "$LIVE_SNAPSHOT" "$config_target"
+  else
+    [ ! -e "$config_target" ] && [ ! -L "$config_target" ]
+  fi
+}
+
+# Leaf's block in init.lua (rels[0]): compare and install the public config with
+# that block appended, exactly as Leaf appends it.
+LEAF_BLOCK=0
+if { [ "$MODE" = apply ] && [ "$LIVE_EXISTED" = 1 ]; } \
+  || { [ "$MODE" != apply ] && [ -f "$config_target" ] && [ ! -L "$config_target" ]; }; then
+  leaf_rc=0
+  perl "$LEAF_LIB" classify "$leaf_source" "$DEST" "$HOME" >/dev/null || leaf_rc=$?
+  case "$leaf_rc" in
+    0) LEAF_BLOCK=1
+       printf 'Leaf block in %s: machine-local; kept, not compared or validated\n' "$config_target" ;;
+    10|12) ;;
+    11) printf 'Leaf block in %s is not exactly what leaf rex install writes here (once, at the end); it counts as drift\n' "$config_target" ;;
+    *) echo "Cannot read $config_target" >&2; exit 1 ;;
+  esac
+fi
+if [ "$LEAF_BLOCK" = 1 ] && [ "$MODE" = apply ]; then
+  LEAF_MERGED="$(mktemp "${TMPDIR:-/tmp}/rex-config-leaf.XXXXXX")"
+  cp -p "$REPO_INIT" "$LEAF_MERGED"  # installed with the public file's mode
+  perl "$LEAF_LIB" merge "$LIVE_SNAPSHOT" "$DEST" "$HOME" "$REPO_INIT" > "$LEAF_MERGED"
+  srcs[0]="$LEAF_MERGED"
+fi
+# matches_source <index> <target>: true when target already holds what rels[index] installs.
+matches_source() {
+  if [ "$1" = 0 ] && [ "$MODE" = apply ]; then
+    [ "$LIVE_EXISTED" = 1 ] && cmp -s "${srcs[0]}" "$LIVE_SNAPSHOT"
+  elif [ "$1" = 0 ] && [ "$LEAF_BLOCK" = 1 ]; then
+    perl "$LEAF_LIB" merge "$2" "$DEST" "$HOME" "$REPO_INIT" | cmp -s - "$2"
+  else
+    cmp -s "${srcs[$1]}" "$2"
+  fi
+}
 changes=()
 change_sources=()
 for i in "${!rels[@]}"; do
@@ -129,7 +198,7 @@ for i in "${!rels[@]}"; do
   if [ -e "$target" ] && [ ! -f "$target" ]; then
     echo "Not a regular file: $target" >&2; exit 1
   fi
-  if [ ! -f "$target" ] || ! cmp -s "${srcs[$i]}" "$target"; then
+  if [ ! -f "$target" ] || ! matches_source "$i" "$target"; then
     change_sources+=("${srcs[$i]}")
     changes+=("$relative")
     if [ "$MODE" = apply ] && [ -f "$target" ] && [ "$FORCE" != 1 ]; then
@@ -161,29 +230,34 @@ if [ -z "$REX" ]; then
 fi
 [ -x "$REX" ] || { echo 'Cannot find Rex CLI; set REX_BIN to its absolute path.' >&2; exit 1; }
 
+# validate_stage: rex config check on a private copy of DEST holding every
+# repo-managed file (the public init.lua without Leaf's block) and none of
+# Leaf's plugin, so validation never runs Leaf's code. Machine-local files the
+# overlay may load stay in the copy.
+validate_stage() {
+  local source
+  STAGE="$(mktemp -d "${TMPDIR:-/tmp}/rex-config-stage.XXXXXX")" || return 1
+  if [ -d "$DEST" ]; then cp -RP "$DEST/." "$STAGE/" || return 1; fi
+  if [ -L "$STAGE/plugins" ]; then rm -f "$STAGE/plugins" || return 1; else rm -rf "$STAGE/plugins/leaf" || return 1; fi
+  for i in "${!rels[@]}"; do
+    source="${srcs[$i]}"
+    [ "$i" != 0 ] || source="$REPO_INIT"
+    mkdir -p "$(dirname "$STAGE/${rels[$i]}")" && rm -f "$STAGE/${rels[$i]}" && cp "$source" "$STAGE/${rels[$i]}" || return 1
+  done
+  "$REX" config check "$STAGE/$CONFIG_NAME"
+}
+
 if [ "$MODE" = check ]; then
   "$REX" config check "$SOURCE/init.lua"
   if [ "${#changes[@]}" -gt 0 ]; then
     printf 'Installed Rex configuration differs (%s files).\n' "${#changes[@]}" >&2
     exit 1
   fi
+  validate_stage
 fi
-if [ "$MODE" = apply ]; then
-  # Stage the merged result (existing destination files that remain, plus every
-  # planned file) and validate it before anything in DEST changes.
-  STAGE="$(mktemp -d "${TMPDIR:-/tmp}/rex-config-stage.XXXXXX")"
-  PARTIAL=''
-  trap 'rm -rf "$STAGE"; [ -z "$PARTIAL" ] || rm -f "$PARTIAL"' EXIT
-  [ ! -d "$DEST" ] || cp -RP "$DEST/." "$STAGE/"
-  for i in "${!rels[@]}"; do
-    mkdir -p "$(dirname "$STAGE/${rels[$i]}")"
-    rm -f "$STAGE/${rels[$i]}"
-    cp "${srcs[$i]}" "$STAGE/${rels[$i]}"
-  done
-  if ! "$REX" config check "$STAGE/$CONFIG_NAME"; then
-    echo 'Staged Rex configuration failed rex config check; nothing installed.' >&2
-    exit 1
-  fi
+if [ "$MODE" = apply ] && ! validate_stage; then
+  echo 'Staged Rex configuration failed rex config check; nothing installed.' >&2
+  exit 1
 fi
 if [ "$MODE" = apply ] && [ "${#changes[@]}" -gt 0 ]; then
   umask 077
@@ -191,6 +265,11 @@ if [ "$MODE" = apply ] && [ "${#changes[@]}" -gt 0 ]; then
   for i in "${!changes[@]}"; do
     relative="${changes[$i]}"
     target="$DEST/$relative"
+    # init.lua is always the first change, so this aborts before anything is replaced.
+    if [ "$i" = 0 ] && [ "$relative" = "$CONFIG_NAME" ] && ! live_unchanged; then
+      echo "$config_target changed while applying (Leaf rewrites it when it opens something); nothing installed. Rerun." >&2
+      exit 1
+    fi
     if [ -f "$target" ]; then
       if [ -z "$backup" ]; then
         mkdir -p "$HOME/.local/state/dotfiles/rex-backups"
@@ -204,11 +283,14 @@ if [ "$MODE" = apply ] && [ "${#changes[@]}" -gt 0 ]; then
     mkdir -p "$(dirname "$target")"
     PARTIAL="$(mktemp "$(dirname "$target")/.rex-config.XXXXXX")"
     cp -p "${change_sources[$i]}" "$PARTIAL"
+    if [ "$i" = 0 ] && [ "$relative" = "$CONFIG_NAME" ] && ! live_unchanged; then
+      echo "$config_target changed while applying (Leaf rewrites it when it opens something); nothing installed. Rerun." >&2
+      exit 1
+    fi
     mv -f "$PARTIAL" "$target"
     PARTIAL=''
   done
   [ -z "$backup" ] || printf 'Backups: %s\n' "$backup"
 fi
-"$REX" config check "$CONFIG"
 printf 'Rex configuration matches; %s file(s) installed.\n' "$([ "$MODE" = apply ] && echo "${#changes[@]}" || echo 0)"
 echo 'Run rex config reload to apply the binding without restarting sessions.'

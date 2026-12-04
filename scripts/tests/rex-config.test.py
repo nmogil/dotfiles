@@ -308,6 +308,182 @@ class RexConfigTest(unittest.TestCase):
         self.assertEqual([b.read_text() for b in backups], ['-- mine\n'])
 
 
+    # --- Leaf's managed block ----------------------------------------------
+
+    def leaf_block(self, open_line='idle'):
+        """The block `leaf rex install` appends, with a plugin Rex can load."""
+        plugin = self.config/'plugins/leaf/init.lua'
+        plugin.parent.mkdir(parents=True, exist_ok=True)
+        plugin.write_text('return { setup = function() end }\n')
+        return ('-- >>> leaf >>>\n'
+                '-- Managed by `leaf rex install`; `leaf rex uninstall` removes it.\n'
+                '-- plugin: 0123456789abcdef\n'
+                f'dofile("{plugin}").setup({{ bin = {{ "{self.home}/.local/bin/leaf" }} }})\n'
+                f'-- open: {open_line}\n'
+                '-- <<< leaf <<<\n')
+
+    @staticmethod
+    def leaf_appended(content, block):
+        """init.lua after `leaf rex install`: trailing newlines trimmed, a blank line, the block."""
+        return content.rstrip('\n') + '\n\n' + block
+
+    def repo_init(self):
+        return (ROOT/'config/rex/init.lua').read_text()
+
+    def backups(self):
+        return sorted((self.home/'.local/state/dotfiles/rex-backups').glob('apply-*/init.lua'))
+
+    def test_leaf_block_survives_apply_and_check_is_clean(self):
+        self.run_setup('--apply')
+        live = self.leaf_appended(self.repo_init(), self.leaf_block())
+        (self.config/'init.lua').write_text(live)
+        preview = self.run_setup().stdout
+        self.assertNotIn('would replace', preview)
+        self.assertIn('Leaf block', preview)
+        self.run_setup('--check')
+        self.run_setup('--apply')
+        self.assertEqual((self.config/'init.lua').read_text(), live)
+        self.assertEqual(self.backups(), [])
+
+    def test_leaf_block_with_a_changed_open_line_is_still_clean(self):
+        self.run_setup('--apply')
+        live = self.leaf_appended(self.repo_init(), self.leaf_block('document diff'))
+        (self.config/'init.lua').write_text(live)
+        self.run_setup('--check')
+        self.run_setup('--apply')
+        self.assertEqual((self.config/'init.lua').read_text(), live)
+
+    def test_fresh_apply_keeps_a_leaf_block_that_is_already_there(self):
+        # Leaf installed before the dotfiles: init.lua holds only Leaf's block.
+        self.config.mkdir(parents=True)
+        block = self.leaf_block()
+        (self.config/'init.lua').write_text(block)
+        self.run_setup('--apply', expected=1)
+        self.assertEqual((self.config/'init.lua').read_text(), block)
+        self.run_setup('--apply', '--force')
+        self.assertEqual((self.config/'init.lua').read_text(), self.leaf_appended(self.repo_init(), block))
+        self.assertEqual([b.read_text() for b in self.backups()], [block])
+        self.run_setup('--check')
+
+    def test_force_keeps_the_leaf_block_and_backs_up_the_rest(self):
+        self.config.mkdir(parents=True)
+        block = self.leaf_block('document')
+        original = self.leaf_appended('rex.bind("cmd+d", "pane.split")\n', block)
+        (self.config/'init.lua').write_text(original)
+        self.assertIn('would replace', self.run_setup().stdout)
+        self.run_setup('--check', expected=1)
+        self.run_setup('--apply', expected=1)
+        self.assertEqual((self.config/'init.lua').read_text(), original)
+        self.run_setup('--apply', '--force')
+        self.assertEqual((self.config/'init.lua').read_text(), self.leaf_appended(self.repo_init(), block))
+        self.assertEqual([b.read_text() for b in self.backups()], [original])
+        self.assertEqual((self.config/'init.lua').stat().st_mode, (ROOT/'config/rex/init.lua').stat().st_mode)
+        self.run_setup('--check')
+
+    def test_malformed_leaf_block_counts_as_drift(self):
+        good = self.leaf_block()
+        lines = good.splitlines(keepends=True)
+        cases = {
+            'unterminated': ''.join(lines[:-1]),
+            'no end marker newline': good[:-1],
+            'begin marker only': '-- >>> leaf >>>\n',
+            'end marker only': '-- <<< leaf <<<\n',
+            'extra line inside': ''.join(lines[:4] + ['leaf_probe = 1\n'] + lines[4:]),
+            'carriage return hides code': good.replace('-- open: idle\n', '-- open: idle\rleaf_probe = 1\n'),
+            'missing open line': ''.join(lines[:4] + lines[5:]),
+            'bad plugin hash': good.replace('0123456789abcdef', 'not-a-hash'),
+            'text after the block': good + 'rex.bind("cmd+d", "pane.split")\n',
+            'two blocks': good + '\n' + good,
+            'indented marker': good.replace('-- <<< leaf <<<', '  -- <<< leaf <<<'),
+        }
+        for name, block in cases.items():
+            with self.subTest(name):
+                shutil.rmtree(self.config, ignore_errors=True)
+                shutil.rmtree(self.home/'.local', ignore_errors=True)
+                self.run_setup('--apply')
+                self.leaf_block()  # the plugin file, so only the block shape decides
+                live = self.leaf_appended(self.repo_init(), block).encode()
+                (self.config/'init.lua').write_bytes(live)
+                self.assertIn('would replace', self.run_setup().stdout)
+                self.run_setup('--check', expected=1)
+                self.run_setup('--apply', expected=1)
+                self.assertEqual((self.config/'init.lua').read_bytes(), live)
+                self.run_setup('--apply', '--force')
+                self.assertEqual((self.config/'init.lua').read_bytes(), (ROOT/'config/rex/init.lua').read_bytes())
+                self.assertEqual([b.read_bytes() for b in self.backups()], [live])
+
+    EVIL = 'error("LEAF_EVIL_EVALUATED")\n'
+
+    def assert_drift_never_evaluated(self, live):
+        """live (bytes) in init.lua: drift everywhere, and Rex never runs code it names."""
+        (self.config/'init.lua').write_bytes(live)
+        outputs = [self.run_setup().stdout]
+        self.assertIn('would replace', outputs[0])
+        outputs.append(self.run_setup('--check', expected=1).stdout)
+        outputs.append(self.run_setup('--apply', expected=1).stderr)
+        self.assertEqual((self.config/'init.lua').read_bytes(), live)
+        result = self.run_setup('--apply', '--force')
+        outputs.append(result.stdout + result.stderr)
+        self.assertEqual((self.config/'init.lua').read_bytes(), (ROOT/'config/rex/init.lua').read_bytes())
+        for output in outputs:
+            self.assertNotIn('LEAF_EVIL_EVALUATED', output)
+
+    def test_substituted_leaf_loader_is_drift_and_never_evaluated(self):
+        good = self.leaf_block()
+        plugin = str(self.config/'plugins/leaf/init.lua')
+        bin_path = f'{self.home}/.local/bin/leaf'
+        evil = self.home/'evil.lua'
+        other = self.home/'other/rex/plugins/leaf/init.lua'
+        other.parent.mkdir(parents=True)
+        escaped = plugin.replace('/', '\\47')  # the same file, in an escape Leaf never writes
+        cases = {
+            'another file': good.replace(f'"{plugin}"', f'"{evil}"'),
+            'another config dir': good.replace(f'"{plugin}"', f'"{other}"'),
+            'escaped path': good.replace(f'"{plugin}"', f'"{escaped}"'),
+            'quote escape': good.replace(f'"{plugin}"', f'"{plugin}\\"..\\""'),
+            'relative path': good.replace(f'"{plugin}"', '"plugins/leaf/init.lua"'),
+            'another bin': good.replace(f'"{bin_path}"', '"/tmp/leaf"'),
+            'two bins': good.replace(f'"{bin_path}"', f'"{bin_path}", "--evil"'),
+        }
+        for name, block in cases.items():
+            with self.subTest(name):
+                shutil.rmtree(self.config, ignore_errors=True)
+                shutil.rmtree(self.home/'.local', ignore_errors=True)
+                self.run_setup('--apply')
+                self.leaf_block()
+                evil.write_text(self.EVIL)
+                other.write_text(self.EVIL)
+                self.assertNotEqual(block, good)
+                self.assert_drift_never_evaluated(self.leaf_appended(self.repo_init(), block).encode())
+
+    def test_validation_never_loads_the_leaf_plugin(self):
+        # A valid block whose plugin fails if anything loads it: every mode must
+        # still pass, because validation never sees Leaf's block or plugin.
+        self.run_setup('--apply')
+        block = self.leaf_block()
+        (self.config/'plugins/leaf/init.lua').write_text(self.EVIL)
+        live = self.leaf_appended(self.repo_init(), block)
+        (self.config/'init.lua').write_text(live)
+        outputs = []
+        for args in ((), ('--check',), ('--apply',)):
+            result = self.run_setup(*args)
+            outputs.append(result.stdout + result.stderr)
+        self.assertEqual((self.config/'init.lua').read_text(), live)
+        mine = self.leaf_appended('rex.bind("cmd+d", "pane.split")\n', block)
+        (self.config/'init.lua').write_text(mine)
+        result = self.run_setup('--apply', '--force')
+        outputs.append(result.stdout + result.stderr)
+        self.assertEqual((self.config/'init.lua').read_text(), live)
+        result = self.run_setup('--check')
+        outputs.append(result.stdout + result.stderr)
+        for output in outputs:
+            self.assertNotIn('LEAF_EVIL_EVALUATED', output)
+
+    def test_leaf_block_in_invalid_utf8_counts_as_drift(self):
+        self.run_setup('--apply')
+        live = b'-- \xff\n' + self.leaf_appended(self.repo_init(), self.leaf_block()).encode()
+        self.assert_drift_never_evaluated(live)
+
     def test_custom_config_name_cannot_overwrite_the_transfer_allowlist(self):
         self.config.mkdir(parents=True)
         allowlist = self.config/'transfer-targets.json'
@@ -319,6 +495,89 @@ class RexConfigTest(unittest.TestCase):
                 self.run_setup('--apply', '--force', expected=1)
                 self.assertEqual(allowlist.read_text(), '{"Steve": {"ssh": "remote"}}\n')
         self.env.pop('REX_CONFIG')
+
+
+@unittest.skipUnless(os.uname().sysname == 'Darwin', 'the installer applies on macOS only')
+class RexConfigStubRexTest(unittest.TestCase):
+    """setup-rex-config.sh against a stub Rex CLI that logs what each check loads."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.home = root/'home'
+        self.home.mkdir()
+        self.config = self.home/'.config/rex'
+        self.log = root/'rex.log'
+        self.append = root/'append.lua'
+        stub = root/'rex'
+        stub.write_text(
+            '#!/bin/sh\n'
+            'for a; do file="$a"; done\n'
+            'echo "check $file" >> "$STUB_LOG"\n'
+            'grep -o \'dofile("[^"]*")\' "$file" | sed \'s/^dofile("//; s/")$//\' | while read -r p; do\n'
+            '  if [ -f "$p" ] && [ ! -L "$p" ]; then echo "loads $p" >> "$STUB_LOG"; else echo "missing $p" >> "$STUB_LOG"; fi\n'
+            'done\n'
+            '[ ! -e "$(dirname "$file")/plugins/leaf" ] || echo "staged plugins/leaf beside $file" >> "$STUB_LOG"\n'
+            'if [ -n "${STUB_APPEND:-}" ] && [ "$file" != "$STUB_LIVE" ] && [ ! -e "$STUB_APPEND.done" ]; then\n'
+            '  mkdir -p "$(dirname "$STUB_LIVE")" && cat "$STUB_APPEND" >> "$STUB_LIVE" && touch "$STUB_APPEND.done"\n'
+            'fi\n')
+        stub.chmod(0o755)
+        self.env = dict(os.environ, HOME=str(self.home), XDG_CONFIG_HOME=str(self.home/'.config'),
+                        REX_BIN=str(stub), STUB_LOG=str(self.log), STUB_LIVE=str(self.config/'init.lua'))
+        for name in ('REX_CONFIG', 'DOTFILES_REX_OVERLAY_DIR', 'DOTFILES_PI_SCAFFOLD_DIR', 'DOTFILES_LOCAL_ENV'):
+            self.env.pop(name, None)
+
+    def run_setup(self, *args, expected=0):
+        result = subprocess.run(['/bin/bash', str(ROOT/'scripts/setup-rex-config.sh'), *args],
+                                env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+        return result
+
+    def leaf_block(self):
+        plugin = self.config/'plugins/leaf/init.lua'
+        plugin.parent.mkdir(parents=True, exist_ok=True)
+        plugin.write_text('return { setup = function() end }\n')
+        return ('-- >>> leaf >>>\n'
+                '-- Managed by `leaf rex install`; `leaf rex uninstall` removes it.\n'
+                '-- plugin: 0123456789abcdef\n'
+                f'dofile("{plugin}").setup({{ bin = {{ "{self.home}/.local/bin/leaf" }} }})\n'
+                '-- open: idle\n'
+                '-- <<< leaf <<<\n')
+
+    def test_validation_never_names_or_stages_the_leaf_plugin(self):
+        self.config.mkdir(parents=True)
+        block = self.leaf_block()
+        (self.config/'init.lua').write_text('-- mine\n\n' + block)
+        self.run_setup('--apply', '--force')
+        repo = (ROOT/'config/rex/init.lua').read_text().rstrip('\n')
+        self.assertEqual((self.config/'init.lua').read_text(), repo + '\n\n' + block)
+        self.run_setup('--check')
+        lines = self.log.read_text().splitlines()
+        checked = [l.split(' ', 1)[1] for l in lines if l.startswith('check ')]
+        self.assertGreaterEqual(len(checked), 2, lines)
+        self.assertNotIn(str(self.config/'init.lua'), [os.path.normpath(c) for c in checked])
+        self.assertEqual([l for l in lines if not l.startswith('check ')], [],
+                         'no checked file loads a plugin or has plugins/leaf beside it')
+
+    def test_init_lua_created_during_apply_is_not_overwritten(self):
+        self.append.write_text(self.leaf_block())
+        self.env['STUB_APPEND'] = str(self.append)
+        result = self.run_setup('--apply', expected=1)
+        self.assertIn('changed while applying', result.stderr)
+        self.assertEqual((self.config/'init.lua').read_text(), self.append.read_text())
+        self.assertFalse((self.home/'.local/state/dotfiles/rex-backups').exists())
+
+    def test_leaf_block_added_during_forced_apply_is_not_dropped(self):
+        self.config.mkdir(parents=True)
+        (self.config/'init.lua').write_text('-- mine\n')
+        self.append.write_text('\n' + self.leaf_block())
+        self.env['STUB_APPEND'] = str(self.append)
+        result = self.run_setup('--apply', '--force', expected=1)
+        self.assertIn('changed while applying', result.stderr)
+        self.assertEqual((self.config/'init.lua').read_text(), '-- mine\n' + self.append.read_text())
+        self.assertFalse((self.home/'.local/state/dotfiles/rex-backups').exists())
+
 
 if __name__ == '__main__':
     unittest.main()

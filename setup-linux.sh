@@ -420,6 +420,19 @@ if should_install "rexboard (agent attention board for Rex)"; then
 fi
 
 # -----------------------------------------------------------------------------
+# Step 8c: Leaf (pinned release, checksum-verified; see docs/leaf.md)
+# -----------------------------------------------------------------------------
+if should_install "Leaf (document/diff reader; Rex palette panes on this host run it)"; then
+    section "Leaf"
+    if [ "$(uname -m)" = x86_64 ]; then
+        run bash "$DOTFILES_DIR/scripts/setup-leaf.sh" --apply \
+            || log "Leaf not fully installed — see ./dot leaf and docs/leaf.md"
+    else
+        log "No pinned Leaf build for $(uname -m) — skipping"
+    fi
+fi
+
+# -----------------------------------------------------------------------------
 # Step 9: flyctl
 # -----------------------------------------------------------------------------
 if should_install "flyctl"; then

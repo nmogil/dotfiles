@@ -1,0 +1,14 @@
+# Pinned Leaf release for macOS (Apple Silicon) and Linux (x86_64). Data only:
+# read by scripts/setup-leaf.sh, never sourced. See docs/leaf.md.
+# Upstream: https://github.com/DeepanshuMishraa/leaf (MIT). The release has no
+# GitHub attestation. The archive checksums match the release's SHA256SUMS and
+# upstream's Homebrew formula; the binary checksums are of the leaf file inside
+# each archive (and match the hand-installed copies on the Mac and the VPS).
+LEAF_VERSION=0.20.2
+LEAF_RELEASE_URL=https://github.com/DeepanshuMishraa/leaf/releases/download/v0.20.2
+LEAF_DARWIN_ARM64_ARCHIVE=leaf-aarch64-apple-darwin.tar.gz
+LEAF_DARWIN_ARM64_ARCHIVE_SHA256=8852e6ef2a172f4290203b6c402bc670dab80b6596f44d9758de23e674cef940
+LEAF_DARWIN_ARM64_BINARY_SHA256=bbd541138532741351bdc26f433f2f631740d792892cc6e6c765fc47a29833b9
+LEAF_LINUX_X86_64_ARCHIVE=leaf-x86_64-unknown-linux-gnu.tar.gz
+LEAF_LINUX_X86_64_ARCHIVE_SHA256=dd14f12cb081c67979fa31665c5ef301c284f37fcad2381ef1715d5c368db1dd
+LEAF_LINUX_X86_64_BINARY_SHA256=5908c79fd8569754c76a324490b85b07481606574043741fdc716286c451594c
