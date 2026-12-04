@@ -242,7 +242,8 @@ new_remote() {
 populate_public() {
   mkdir -p scripts/lib \
     && cp "$ROOT/scripts/update.sh" scripts/update.sh \
-    && cp "$ROOT/scripts/lib/local-env.sh" "$ROOT/scripts/lib/pi-cli.sh" "$ROOT/scripts/lib/pi_version.py" scripts/lib/ \
+    && cp "$ROOT/scripts/lib/local-env.sh" "$ROOT/scripts/lib/pi-cli.sh" "$ROOT/scripts/lib/pi_version.py" \
+      "$ROOT/scripts/lib/leaf-rex-block.pl" scripts/lib/ \
     && cp "$ROOT/scripts/setup-rex-config.sh" scripts/setup-rex-config.sh \
     && cp "$ROOT/scripts/sync-pi-config.sh" "$ROOT/scripts/sync-pi-config.py" scripts/ \
     && mkdir -p config && cp -R "$ROOT/config/rex" config/rex \
@@ -1203,12 +1204,13 @@ else bad "real installer: a real run leaves a differing init.lua alone and insta
 # Leaf appends its managed block to the live init.lua and rewrites its open line.
 fresh
 STUB_REAL_REX=1 run_update
-leaf_block='-- >>> leaf >>>
--- Managed by `leaf rex install`; `leaf rex uninstall` removes it.
+leaf_block="-- >>> leaf >>>
+-- Managed by \`leaf rex install\`; \`leaf rex uninstall\` removes it.
 -- plugin: 0123456789abcdef
-dofile("/x/plugins/leaf/init.lua").setup({ bin = { "/x/leaf" } })
+dofile(\"$HOME/.config/rex/plugins/leaf/init.lua\").setup({ bin = { \"$HOME/.local/bin/leaf\" } })
 -- open: document diff
--- <<< leaf <<<'
+-- <<< leaf <<<"
+mkdir -p "$HOME/.config/rex/plugins/leaf" && echo 'return {}' > "$HOME/.config/rex/plugins/leaf/init.lua" || die "leaf plugin"
 printf '\n%s\n' "$leaf_block" >> "$HOME/.config/rex/init.lua" || die "leaf block"
 cp "$HOME/.config/rex/init.lua" "$TMP/leaf-init.lua" || die "leaf copy"
 reset_calls
@@ -1217,6 +1219,14 @@ if [ "$RC" = 0 ] && has "✓ image paste config apply" && has "✓ image paste c
   && cmp -s "$TMP/leaf-init.lua" "$HOME/.config/rex/init.lua" && [ ! -e "$HOME/.local/state/dotfiles/rex-backups" ]; then
   ok "real installer: Leaf's block in init.lua survives update and is not drift"
 else bad "real installer: Leaf's block in init.lua survives update and is not drift"; show_calls; fi
+sed "s#\"$HOME/.local/bin/leaf\"#\"/tmp/leaf\"#" "$TMP/leaf-init.lua" > "$HOME/.config/rex/init.lua" || die "substituted block"
+cp "$HOME/.config/rex/init.lua" "$TMP/leaf-init.lua" || die "leaf copy"
+reset_calls
+STUB_REAL_REX=1 run_update
+if [ "$RC" = 0 ] && has "needs manual review" && ! called "rex config --apply" \
+  && cmp -s "$TMP/leaf-init.lua" "$HOME/.config/rex/init.lua"; then
+  ok "real installer: a Leaf block naming another leaf binary is drift that update leaves for review"
+else bad "real installer: a Leaf block naming another leaf binary is drift that update leaves for review"; show_calls; fi
 
 # --- 9: platform handling --------------------------------------------------------
 fresh
