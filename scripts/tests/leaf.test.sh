@@ -2,10 +2,13 @@
 # Tests for scripts/setup-leaf.sh (./dot leaf). Hermetic: a temp HOME, a copy
 # of the installer beside a fixture release.pins, fixture releases served over
 # file://, stub uname/id/rex, and temp directories standing in for
-# /usr/local/bin and the rest of the default PATH.
+# /usr/local/bin and the rest of the default PATH. The test user stands in for
+# root as a trusted owner (DOTFILES_LEAF_TRUSTED_UID).
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-TMP="$(mktemp -d)"
+# Physical path: the installer refuses links above a binary it puts on root's PATH.
+TMP="$(cd -P "$(mktemp -d)" && pwd -P)"
+REAL_UID="$(id -u)"
 trap 'chmod -R u+w "$TMP" 2>/dev/null; rm -rf "$TMP"' EXIT
 pass=0; failn=0
 ok()  { printf 'ok   %s\n' "$1"; pass=$((pass+1)); }
@@ -17,11 +20,13 @@ OUT="$TMP/out"
 REPO="$TMP/repo"; STUB="$TMP/stub"; REL="$TMP/release"; LINKDIR="$TMP/usr-local-bin"; SYSBIN="$TMP/sysbin"
 REXSTUB="$TMP/rex-app/rex"; LEAF_CALLS="$TMP/leaf-calls"
 mkdir -p "$REPO/scripts" "$REPO/config/leaf" "$STUB" "$REL" "$TMP/rex-app" || die mkdir
+mkdir -p "$REPO/scripts/lib" || die mkdir
 cp "$ROOT/scripts/setup-leaf.sh" "$REPO/scripts/" || die "copy installer"
+cp "$ROOT/scripts/lib/leaf-rex-block.pl" "$REPO/scripts/lib/" || die "copy classifier"
 
 # Fixture releases: a top-level leaf (as upstream packages it) that logs its
-# argv and environment, and on `rex install` appends a marked block the way
-# `leaf rex install` does.
+# argv and environment, and on `rex install` writes its plugin and appends the
+# block exactly as `leaf rex install` does.
 build() {  # build <triple>
   local dir="$TMP/build-$1"
   mkdir -p "$dir" || die build
@@ -33,7 +38,9 @@ case "\$*" in
   "rex install")
     [ -z "\${STUB_LEAF_REX_FAIL:-}" ] || { echo "leaf: rex config check failed" >&2; exit 1; }
     cfg="\${REX_CONFIG:-\${XDG_CONFIG_HOME:-\$HOME/.config}/rex/init.lua}"
-    printf '\n-- >>> leaf >>>\n-- fixture\n-- <<< leaf <<<\n' >> "\$cfg"
+    plugin="\$(dirname "\$cfg")/plugins/leaf/init.lua"
+    mkdir -p "\$(dirname "\$plugin")" && echo 'return {}' > "\$plugin"
+    printf '\n-- >>> leaf >>>\n-- Managed by \`leaf rex install\`; \`leaf rex uninstall\` removes it.\n-- plugin: 0123456789abcdef\ndofile("%s").setup({ bin = { "%s" } })\n-- open: idle\n-- <<< leaf <<<\n' "\$plugin" "\$0" >> "\$cfg"
     echo "Leaf is in Rex's command palette." ;;
 esac
 EOF
@@ -87,7 +94,8 @@ run() {
   (cd "$TMP" && env -i HOME="$HOMEDIR" PATH="${STUB_PATH:-$STUB}:/usr/bin:/bin" \
     STUB_OS="${STUB_OS:-Linux}" STUB_ARCH="${STUB_ARCH:-x86_64}" STUB_UID="${STUB_UID:-1000}" \
     STUB_LEAF_REX_FAIL="${STUB_LEAF_REX_FAIL:-}" REX_BIN="${TEST_REX_BIN-$REXSTUB}" \
-    DOTFILES_LEAF_LINK_DIR="$LINKDIR" DOTFILES_LEAF_DEFAULT_PATH="$LINKDIR:$SYSBIN" \
+    DOTFILES_LEAF_LINK_DIR="$LINKDIR" DOTFILES_LEAF_DEFAULT_PATH="${TEST_DEFAULT_PATH:-$LINKDIR:$SYSBIN}" \
+    DOTFILES_LEAF_TRUSTED_UID="${TEST_TRUSTED_UID-$REAL_UID}" \
     "$BASH" "$REPO/scripts/setup-leaf.sh" "$@") > "$OUT" 2>&1
   RC=$?
 }
@@ -121,11 +129,12 @@ fresh; run --force
 
 # --- Linux: fresh machine ----------------------------------------------------
 fresh; run
-[ "$RC" = 0 ] && has "would install leaf 9.9.9" && has "sudo ln -s $DST $LINKDIR/leaf" && [ -z "$(home_files)" ] \
+[ "$RC" = 0 ] && has "would install leaf 9.9.9" && has "sudo install -m 0755 -o root -g root $DST $LINKDIR/leaf" \
+  && ! has "ln -s" && [ -z "$(home_files)" ] \
   && [ -z "$(ls -A "$LINKDIR")" ] && ok "Linux dry-run (default) reports the install and the PATH link, writes nothing" \
   || bad "Linux dry-run (default) reports the install and the PATH link, writes nothing"
 fresh; STUB_UID=0 run
-[ "$RC" = 0 ] && has "would link $LINKDIR/leaf -> $DST" && [ -z "$(ls -A "$LINKDIR")" ] \
+[ "$RC" = 0 ] && has "would link $LINKDIR/leaf -> $DST once it is installed" && [ -z "$(ls -A "$LINKDIR")" ] \
   && ok "Linux dry-run as root reports the link it would make" || bad "Linux dry-run as root reports the link it would make"
 fresh; run --check
 [ "$RC" = 3 ] && has "not installed" && [ -z "$(home_files)" ] \
@@ -149,19 +158,67 @@ mv "$REL/away" "$REL/leaf-x86_64-unknown-linux-gnu.tar.gz" || die mv
 leaf_ran && bad "Linux never runs leaf" || ok "Linux never runs leaf"
 
 # --- Linux: the default PATH -----------------------------------------------------
+INSTALL_HINT="sudo install -m 0755 -o root -g root $DST $LINKDIR/leaf"
 fresh; run --apply
 [ "$RC" = 1 ] && [ "$(sha "$DST")" = "$LINUX_BINARY_SHA" ] && [ -z "$(ls -A "$LINKDIR")" ] \
-  && has "not root" && has "sudo ln -s $DST $LINKDIR/leaf" && has "cargo" \
-  && ok "Linux --apply as a non-root user installs the binary but reports it can't link onto the default PATH" \
-  || bad "Linux --apply as a non-root user installs the binary but reports it can't link onto the default PATH"
+  && has "not root" && has "$INSTALL_HINT" && has "$LINUX_BINARY_SHA" && has "cargo" && ! has "ln -s" \
+  && ok "Linux --apply as a non-root user installs the binary and recommends a verified root-owned copy, never a symlink" \
+  || bad "Linux --apply as a non-root user installs the binary and recommends a verified root-owned copy, never a symlink"
 run --check
 [ "$RC" = 1 ] && has "not on the default PATH" && has "cargo" \
   && ok "Linux --check fails when leaf does not resolve on the default PATH" \
   || bad "Linux --check fails when leaf does not resolve on the default PATH"
+cp -p "$DST" "$LINKDIR/leaf" && chmod 755 "$LINKDIR/leaf"
+run --check
+[ "$RC" = 0 ] && has "root-owned copy of the pinned 9.9.9 build" \
+  && ok "Linux --check accepts a root-owned, verified copy on the default PATH" \
+  || bad "Linux --check accepts a root-owned, verified copy on the default PATH"
+chmod 775 "$LINKDIR/leaf"; run --check
+[ "$RC" = 1 ] && has "not $DST or a root-owned copy" && ok "Linux --check refuses a group-writable copy on the default PATH" \
+  || bad "Linux --check refuses a group-writable copy on the default PATH"
+chmod 755 "$LINKDIR/leaf"; printf 'tampered\n' >> "$LINKDIR/leaf"; run --check
+[ "$RC" = 1 ] && has "not $DST or a root-owned copy" && ok "Linux --check refuses a copy on the default PATH that isn't the pinned build" \
+  || bad "Linux --check refuses a copy on the default PATH that isn't the pinned build"
+fresh; TEST_TRUSTED_UID="" STUB_UID=0 run --apply
+[ "$RC" = 1 ] && [ -f "$DST" ] && [ -z "$(ls -A "$LINKDIR")" ] && has "not root-owned" \
+  && ok "Linux --apply as root won't link a binary that root doesn't own onto the default PATH" \
+  || bad "Linux --apply as root won't link a binary that root doesn't own onto the default PATH"
+fresh; mkdir -p "$HOMEDIR/.local/bin"; chmod 775 "$HOMEDIR/.local/bin"
+STUB_UID=0 run --apply
+[ "$RC" = 1 ] && [ -f "$DST" ] && [ -z "$(ls -A "$LINKDIR")" ] && has "not root-owned" \
+  && ok "Linux --apply as root won't link a binary in a group-writable directory onto the default PATH" \
+  || bad "Linux --apply as root won't link a binary in a group-writable directory onto the default PATH"
+fresh; STUB_UID=0 run --apply; chmod 777 "$HOMEDIR/.local"
+run --check
+[ "$RC" = 1 ] && has "not root-owned" && ok "Linux --check flags a default-PATH link whose target became writable by others" \
+  || bad "Linux --check flags a default-PATH link whose target became writable by others"
+chmod 755 "$HOMEDIR/.local"
 fresh; STUB_UID=0 run --apply; rm -f "$LINKDIR/leaf"; ln -s "$DST" "$SYSBIN/leaf"
 run --check
-[ "$RC" = 0 ] && has "$SYSBIN/leaf" && ok "Linux --check accepts any default-PATH entry that resolves to ~/.local/bin/leaf" \
-  || bad "Linux --check accepts any default-PATH entry that resolves to ~/.local/bin/leaf"
+[ "$RC" = 0 ] && has "$SYSBIN/leaf" && ok "Linux --check accepts any default-PATH entry that is ~/.local/bin/leaf" \
+  || bad "Linux --check accepts any default-PATH entry that is ~/.local/bin/leaf"
+ln -s "$TMP/nowhere" "$LINKDIR/leaf"; run --check
+[ "$RC" = 0 ] && has "$SYSBIN/leaf" && ok "Linux --check skips a dangling link the way sh's command -v does" \
+  || bad "Linux --check skips a dangling link the way sh's command -v does"
+rm -f "$LINKDIR/leaf"; ln -s "$LINKDIR/leaf2" "$LINKDIR/leaf"; ln -s "$LINKDIR/leaf" "$LINKDIR/leaf2"; run --check
+[ "$RC" = 0 ] && has "$SYSBIN/leaf" && ok "Linux --check gets past a symlink cycle on the default PATH (no hang)" \
+  || bad "Linux --check gets past a symlink cycle on the default PATH (no hang)"
+rm -f "$SYSBIN/leaf"; STUB_UID=0 run --apply
+[ "$RC" = 1 ] && [ "$(readlink "$LINKDIR/leaf")" = "$LINKDIR/leaf2" ] && ! has "linked" \
+  && ok "Linux --apply never replaces a broken link at /usr/local/bin/leaf" \
+  || bad "Linux --apply never replaces a broken link at /usr/local/bin/leaf"
+fresh; STUB_UID=0 run --apply; rm -f "$LINKDIR/leaf"; mkdir "$LINKDIR/leaf"
+run --check
+[ "$RC" = 1 ] && has "not on the default PATH" && ok "Linux --check does not count a directory named leaf" \
+  || bad "Linux --check does not count a directory named leaf"
+STUB_UID=0 run --apply
+[ "$RC" = 1 ] && [ -d "$LINKDIR/leaf" ] && [ -z "$(ls -A "$LINKDIR/leaf")" ] && ! has "linked" \
+  && ok "Linux --apply never creates a link inside a directory named leaf" \
+  || bad "Linux --apply never creates a link inside a directory named leaf"
+fresh; TEST_DEFAULT_PATH="$SYSBIN" STUB_UID=0 run --apply
+[ "$RC" = 1 ] && [ -L "$LINKDIR/leaf" ] && has "still doesn't resolve" \
+  && ok "Linux --apply re-checks the default PATH after linking" \
+  || bad "Linux --apply re-checks the default PATH after linking"
 fresh; mkdir -p "$TMP/elsewhere"; printf '#!/bin/sh\n' > "$TMP/elsewhere/leaf"; chmod 755 "$TMP/elsewhere/leaf"
 ln -s "$TMP/elsewhere/leaf" "$LINKDIR/leaf"
 STUB_UID=0 run --apply
@@ -284,12 +341,70 @@ mac --check
 [ "$RC" = 0 ] && has "matches the pinned 9.9.9 build" && has "already in $CONFIG" && [ "$(wc -l < "$LEAF_CALLS" | tr -d ' ')" = 1 ] \
   && ok "macOS --check passes and reports the block without running leaf" \
   || bad "macOS --check passes and reports the block without running leaf"
-fresh; rex_config_with '-- >>> leaf >>>
-'
+for marker in '-- >>> leaf >>>' '-- <<< leaf <<<'; do
+  fresh; rex_config_with "-- dotfiles init.lua
+
+$marker
+"
+  before="$(sha "$CONFIG")"
+  mac --apply
+  [ "$RC" = 1 ] && ! leaf_ran && has "malformed" && [ "$(sha "$CONFIG")" = "$before" ] && ! has "already in" \
+    && ok "macOS --apply refuses to run leaf rex install over a lone '$marker' marker" \
+    || bad "macOS --apply refuses to run leaf rex install over a lone '$marker' marker"
+  mac --check
+  [ "$RC" = 1 ] && has "malformed" && ok "macOS --check fails on a lone '$marker' marker" \
+    || bad "macOS --check fails on a lone '$marker' marker"
+done
+fresh; rex_config_with "-- dotfiles init.lua
+
+-- >>> leaf >>>
+-- Managed by \`leaf rex install\`; \`leaf rex uninstall\` removes it.
+-- plugin: 0123456789abcdef
+dofile(\"$HOMEDIR/.config/rex/plugins/leaf/init.lua\").setup({ bin = { \"/tmp/other-leaf\" } })
+-- open: idle
+-- <<< leaf <<<
+"
 mac --apply
-[ "$RC" = 0 ] && ! leaf_ran && has "already in $CONFIG" \
-  && ok "macOS --apply leaves any existing leaf marker to ./dot rex config (never reinstalls over it)" \
-  || bad "macOS --apply leaves any existing leaf marker to ./dot rex config (never reinstalls over it)"
+[ "$RC" = 1 ] && ! leaf_ran && has "malformed" \
+  && ok "macOS --apply treats a block naming another leaf as malformed (same rules as ./dot rex config)" \
+  || bad "macOS --apply treats a block naming another leaf as malformed (same rules as ./dot rex config)"
+
+# Leaf writes init.lua and plugins/leaf/init.lua with plain writes that follow
+# links, and reads an unreadable or non-UTF-8 init.lua as empty.
+preflight() {  # preflight <name> <setup-command...>: leaf rex install must not run
+  local name="$1"; shift
+  fresh; rex_config_with '-- dotfiles init.lua
+'
+  "$@" || die "preflight setup: $name"
+  mac --apply
+  [ "$RC" = 1 ] && ! leaf_ran && ! grep -Fq 'leaf >>>' "$TMP/outside.lua" 2>/dev/null \
+    && ok "macOS --apply refuses leaf rex install when $name" \
+    || bad "macOS --apply refuses leaf rex install when $name"
+}
+outside() { printf -- '-- outside\n' > "$TMP/outside.lua"; }
+p_plugin_link() { outside && mkdir -p "$HOMEDIR/.config/rex/plugins/leaf" && ln -s "$TMP/outside.lua" "$HOMEDIR/.config/rex/plugins/leaf/init.lua"; }
+p_plugins_dir_link() { mkdir -p "$TMP/outside-dir/leaf" && ln -s "$TMP/outside-dir" "$HOMEDIR/.config/rex/plugins"; }
+p_leaf_dir_link() { mkdir -p "$TMP/outside-dir" "$HOMEDIR/.config/rex/plugins" && ln -s "$TMP/outside-dir" "$HOMEDIR/.config/rex/plugins/leaf"; }
+p_plugin_hardlink() { outside && mkdir -p "$HOMEDIR/.config/rex/plugins/leaf" && ln "$TMP/outside.lua" "$HOMEDIR/.config/rex/plugins/leaf/init.lua"; }
+p_init_hardlink() { rm -f "$TMP/outside.lua" && ln "$CONFIG" "$TMP/outside.lua"; }
+p_config_dir_link() { mkdir -p "$TMP/outside-rex" && mv "$CONFIG" "$TMP/outside-rex/init.lua" && rmdir "$HOMEDIR/.config/rex" && ln -s "$TMP/outside-rex" "$HOMEDIR/.config/rex"; }
+p_not_utf8() { printf -- '-- \377\n' > "$CONFIG"; }
+p_unreadable() { chmod 000 "$CONFIG"; }
+p_plugin_dir_is_file() { mkdir -p "$HOMEDIR/.config/rex" && printf 'x\n' > "$HOMEDIR/.config/rex/plugins"; }
+preflight "plugins/leaf/init.lua is a symlink" p_plugin_link
+preflight "plugins is a symlink" p_plugins_dir_link
+preflight "plugins/leaf is a symlink" p_leaf_dir_link
+preflight "plugins/leaf/init.lua has another hard link" p_plugin_hardlink
+preflight "init.lua has another hard link" p_init_hardlink
+preflight "the Rex config directory is a symlink" p_config_dir_link
+preflight "init.lua is not valid UTF-8" p_not_utf8
+[ "$(od -An -c "$CONFIG" | tr -d ' \n')" = '--377\n' ] && ok "a non-UTF-8 init.lua is left byte-for-byte alone" \
+  || bad "a non-UTF-8 init.lua is left byte-for-byte alone"
+if [ "$REAL_UID" != 0 ]; then
+  preflight "init.lua is unreadable" p_unreadable
+  chmod 644 "$CONFIG"
+fi
+preflight "plugins is a file" p_plugin_dir_is_file
 fresh; mac --apply
 [ "$RC" = 0 ] && [ "$(sha "$DST")" = "$MAC_BINARY_SHA" ] && ! leaf_ran && has "./dot rex config --apply" && [ ! -e "$CONFIG" ] \
   && ok "macOS --apply skips leaf rex install until the dotfiles Rex config exists" \

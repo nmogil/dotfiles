@@ -21,7 +21,7 @@ and dispatches to them.
 | tmux | `.tmux.conf` |
 | Hunk / Ghostty | `config/hunk/config.toml`, `config/ghostty/config` |
 | Rex image paste | `config/rex/` + `scripts/setup-rex-config.sh` (Mac only; pinned MIT plugin; see `docs/rex-image-paste.md`) |
-| Leaf's block in the live Rex `init.lua` (machine-local: kept, not drift) | `LEAF_PERL` in `scripts/setup-rex-config.sh` (exact shape `leaf rex install` writes; see `docs/leaf.md`) |
+| Leaf's block in the live Rex `init.lua` (machine-local: kept, not drift) | `scripts/lib/leaf-rex-block.pl` (exact bytes `leaf rex install` writes; shared by `scripts/setup-rex-config.sh` and `scripts/setup-leaf.sh`; see `docs/leaf.md`) |
 | macOS setup steps | `setup.sh` |
 | Linux setup steps | `setup-linux.sh` |
 | Repo cloning | `clone-repos.sh` (list lives in gitignored `repos.txt`) |

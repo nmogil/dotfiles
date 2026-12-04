@@ -9,11 +9,16 @@
 #          third-party-tap installs on these Macs while their command line
 #          tools are out of date.
 #   Linux: `leaf` must also resolve on the default PATH. Leaf's Rex plugin runs
-#          `command -v leaf` on a remote host and, when that misses, builds Leaf
-#          with `cargo install leaf-reader`. As root, --apply links
-#          /usr/local/bin/leaf to ~/.local/bin/leaf; otherwise it says how.
+#          `sh -c 'command -v leaf'` on a remote host and, when that misses,
+#          builds Leaf with `cargo install leaf-reader`. The default PATH is
+#          root's too, so whatever it finds must be root-owned and writable by
+#          root alone. As root, --apply links /usr/local/bin/leaf to
+#          ~/.local/bin/leaf when that binary is; other users get the
+#          `sudo install` command for a verified root-owned copy.
 #   macOS: --apply runs `leaf rex install` (Leaf's block in the Rex config,
-#          kept by ./dot rex config) only when that block is absent.
+#          kept by ./dot rex config) only when there is no Leaf marker at all
+#          (scripts/lib/leaf-rex-block.pl decides) and every path Leaf writes
+#          is a plain file or directory.
 #
 # Checks are read-only and never run leaf. Nothing here runs `leaf agent
 # setup`, which edits other agents' hook configs.
@@ -21,16 +26,18 @@
 # Exit codes: 0 ok; 1 problem (differs, failed, refused); 2 usage;
 # 3 (--check only) leaf is not installed.
 #
-# DOTFILES_LEAF_LINK_DIR (default /usr/local/bin) and DOTFILES_LEAF_DEFAULT_PATH
-# (default: Debian/Ubuntu's PATH for root, without games or snap) exist for the
-# tests.
+# DOTFILES_LEAF_LINK_DIR (default /usr/local/bin), DOTFILES_LEAF_DEFAULT_PATH
+# (default: Debian/Ubuntu's PATH for root, without games or snap) and
+# DOTFILES_LEAF_TRUSTED_UID (an owner trusted like root; unset by default)
+# exist for the tests.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PINS="$ROOT/config/leaf/release.pins"
 LINK_DIR="${DOTFILES_LEAF_LINK_DIR:-/usr/local/bin}"
 DEFAULT_PATH="${DOTFILES_LEAF_DEFAULT_PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
+TRUSTED_UIDS="0${DOTFILES_LEAF_TRUSTED_UID:+ $DOTFILES_LEAF_TRUSTED_UID}"
 REX_CONFIG_FILE="${REX_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/rex/init.lua}"
-LEAF_BEGIN='-- >>> leaf >>>'
+LEAF_LIB="$ROOT/scripts/lib/leaf-rex-block.pl"
 
 usage() {
   cat <<'EOF'
@@ -75,17 +82,6 @@ pin() {
 
 sha256_of() {
   if command -v sha256sum >/dev/null 2>&1; then sha256sum -- "$1"; else shasum -a 256 -- "$1"; fi | cut -d' ' -f1
-}
-
-# resolve <path>: the physical path, following symlinks (no readlink -f on macOS).
-resolve() {
-  local p="$1" link dir
-  while [ -L "$p" ]; do
-    link="$(readlink "$p")"
-    case "$link" in /*) p="$link" ;; *) p="$(dirname "$p")/$link" ;; esac
-  done
-  dir="$(cd -P "$(dirname "$p")" 2>/dev/null && pwd -P)" || return 1
-  printf '%s/%s' "$dir" "$(basename "$p")"
 }
 
 # dst_state: sets STATE to missing|match|noexec|differs and DST_SHA; dies on a
@@ -133,7 +129,7 @@ binary_step() {
       noexec) say "leaf at $DST matches the pin but is not executable (./dot leaf --apply)" >&2; return 1 ;;
     esac
     onpath="$(command -v leaf 2>/dev/null || true)"
-    if [ -n "$onpath" ] && [ "$(resolve "$onpath" || true)" != "$(resolve "$DST" || true)" ]; then
+    if [ -n "$onpath" ] && ! [ "$onpath" -ef "$DST" ]; then
       say "leaf at $onpath shadows $DST on PATH; remove it or fix PATH" >&2
       return 1
     fi
@@ -205,47 +201,111 @@ binary_step() {
 }
 
 # ------------------------------------------------- Linux: the default PATH
-# default_path_leaf: the first leaf (file or symlink, even a dangling one) in
-# the default PATH, or nothing.
+# default_path_leaf: what Leaf's remote bootstrap would run: `command -v leaf`
+# in sh with only the default PATH (it skips directories, dangling links and
+# link cycles the same way).
 default_path_leaf() {
-  local dir rest="$DEFAULT_PATH:"
-  while [ -n "$rest" ]; do
-    dir="${rest%%:*}" rest="${rest#*:}"
-    [ -n "$dir" ] || continue
-    if [ -e "$dir/leaf" ] || [ -L "$dir/leaf" ]; then printf '%s/leaf' "$dir"; return 0; fi
-  done
+  env -i PATH="$DEFAULT_PATH" /bin/sh -c 'command -v leaf' 2>/dev/null || true
+}
+
+# root_only <file|dir> <path>: the path, and every directory above it both as
+# written and physically, are owned by a trusted uid and writable by no one
+# else. A root-owned sticky directory (such as /tmp) is allowed above it. A
+# file must be a regular file, not a link.
+# shellcheck disable=SC2016
+ROOT_ONLY_PERL='
+use strict; use warnings;
+use Cwd qw(abs_path); use File::Basename qw(dirname);
+my ($kind, $path, @uids) = @ARGV;
+my %trusted = map { $_ => 1 } @uids;
+sub safe_dir {
+  my @st = lstat($_[0]) or return 0;
+  return 0 unless $trusted{$st[4]};
+  return 1 if -l _;
+  return 0 unless -d _;
+  return 1 unless $st[2] & 022;
+  return ($st[2] & 01000) && $st[4] == 0;
+}
+my $dir = $path;
+if ($kind eq "file") {
+  my @st = lstat($path) or exit 1;
+  exit 1 if -l _ || ! -f _ || !$trusted{$st[4]} || ($st[2] & 022);
+  $dir = dirname($path);
+}
+for my $start ($dir, abs_path($dir)) {
+  defined $start or exit 1;
+  my $d = $start;
+  while (1) {
+    safe_dir($d) or exit 1;
+    last if $d eq "/" || $d eq ".";
+    $d = dirname($d);
+  }
+}
+exit 0;
+'
+root_only() {
+  # shellcheck disable=SC2086
+  perl -e "$ROOT_ONLY_PERL" "$1" "$2" $TRUSTED_UIDS
 }
 
 linux_path_step() {
-  local found link="$LINK_DIR/leaf" hint
+  local found link="$LINK_DIR/leaf" hint copy
   hint="Leaf's Rex plugin would fall back to cargo install leaf-reader (a Rust build) on this host"
+  copy="sudo install -m 0755 -o root -g root $DST $link && sha256sum $link (expect $BINARY_SHA)"
   found="$(default_path_leaf)"
   if [ -n "$found" ]; then
-    if [ "$(resolve "$found" || true)" = "$(resolve "$DST" || true)" ]; then
-      say "leaf resolves on the default PATH via $found."
+    if [ "$found" -ef "$DST" ]; then
+      if root_only file "$DST"; then
+        say "leaf resolves on the default PATH via $found ($DST, root-owned)."
+        return 0
+      fi
+      say "$found on the default PATH runs $DST, which is not root-owned or is writable by others; replace it with a root-owned copy: $copy" >&2
+    elif root_only file "$found" && [ "$(sha256_of "$found")" = "$BINARY_SHA" ]; then
+      say "leaf resolves on the default PATH via $found (a root-owned copy of the pinned $VERSION build)."
       return 0
+    else
+      say "$found is first on the default PATH but is not $DST or a root-owned copy of the pinned $VERSION build; not touching it" >&2
     fi
-    say "$found is first on the default PATH but is not $DST; remove it or link it to $DST (not touching it)" >&2
     [ "$MODE" = --dry-run ] && return 0
     return 1
   fi
-  if [ "$(id -u)" = 0 ]; then
+  if [ "$(id -u)" != 0 ]; then
     case "$MODE" in
-      --check) say "leaf is not on the default PATH ($DEFAULT_PATH); $hint. ./dot leaf --apply links $link" >&2; return 1 ;;
-      --dry-run) say "would link $link -> $DST (default PATH)"; return 0 ;;
+      --dry-run) say "can't put leaf on the default PATH as a non-root user; --apply will print: $copy"; return 0 ;;
+      --check) say "leaf is not on the default PATH ($DEFAULT_PATH); $hint. Run: $copy" >&2; return 1 ;;
     esac
-    mkdir -p "$LINK_DIR" || die "couldn't create $LINK_DIR"
-    # ln -s without -f fails if anything appeared at $link, so nothing is overwritten.
-    ln -s "$DST" "$link" || die "couldn't link $link -> $DST"
-    say "linked $link -> $DST so leaf resolves on the default PATH."
+    say "leaf is not on the default PATH and this is not root, so nothing was put there; $hint. Run: $copy" >&2
+    return 1
+  fi
+  if [ "$MODE" = --check ]; then
+    say "leaf is not on the default PATH ($DEFAULT_PATH); $hint. ./dot leaf --apply links $link" >&2
+    return 1
+  fi
+  if [ "$MODE" = --dry-run ] && [ ! -e "$DST" ]; then
+    say "would link $link -> $DST once it is installed, if it and the directories above it are root-owned and writable by root alone"
     return 0
   fi
-  case "$MODE" in
-    --dry-run) say "can't link $link as a non-root user; --apply will ask you to run: sudo ln -s $DST $link"; return 0 ;;
-    --check) say "leaf is not on the default PATH ($DEFAULT_PATH); $hint. Run: sudo ln -s $DST $link" >&2; return 1 ;;
-  esac
-  say "leaf is not on the default PATH and this is not root, so $link was not made; $hint. Run: sudo ln -s $DST $link" >&2
-  return 1
+  if ! root_only file "$DST"; then
+    say "$DST is not root-owned or is writable by others (it or a directory above it); not linking it onto root's default PATH. Fix the ownership, or run: $copy" >&2
+    [ "$MODE" = --dry-run ] && return 0
+    return 1
+  fi
+  if [ "$MODE" = --dry-run ]; then
+    say "would link $link -> $DST (default PATH)"
+    return 0
+  fi
+  mkdir -p "$LINK_DIR" || die "couldn't create $LINK_DIR"
+  root_only dir "$LINK_DIR" || die "$LINK_DIR is not root-owned or is writable by others; not linking into it"
+  # symlink(2) fails if anything is at $link, even a directory or a broken link,
+  # so nothing is overwritten and no link lands inside a directory.
+  perl -e 'symlink($ARGV[0], $ARGV[1]) or die "$!\n"' "$DST" "$link" \
+    || die "couldn't link $link -> $DST (something is already there; not touching it)"
+  found="$(default_path_leaf)"
+  if [ -z "$found" ] || ! [ "$found" -ef "$DST" ]; then
+    say "linked $link -> $DST, but leaf still doesn't resolve to it on the default PATH (found: ${found:-nothing}); check $DEFAULT_PATH" >&2
+    return 1
+  fi
+  say "linked $link -> $DST so leaf resolves on the default PATH."
 }
 
 # ----------------------------------------------- macOS: Rex command palette
@@ -257,24 +317,57 @@ rex_cli() {
   if [ -x "$bundled" ]; then printf '%s' "$bundled"; fi
 }
 
+# nlink <path>: its hard link count, without following a link.
+nlink() { perl -e 'my @st = lstat($ARGV[0]) or exit 1; print $st[3]' "$1"; }
+
+# leaf_write_problem <config> <plugin>: the first reason `leaf rex install`
+# must not write these paths, or nothing. Leaf writes them with plain writes
+# that follow links and creates missing directories.
+leaf_write_problem() {
+  local config="$1" plugin="$2" dir p
+  dir="$(dirname "$config")"
+  if [ -L "$dir" ] || [ ! -d "$dir" ]; then echo "$dir is a symlink or not a directory"; return; fi
+  for p in "$dir/plugins" "$dir/plugins/leaf"; do
+    if [ -L "$p" ]; then echo "$p is a symlink"; return; fi
+    if [ -e "$p" ] && [ ! -d "$p" ]; then echo "$p is not a directory"; return; fi
+  done
+  for p in "$config" "$plugin"; do
+    [ -e "$p" ] || [ -L "$p" ] || continue
+    if [ -L "$p" ]; then echo "$p is a symlink"; return; fi
+    if [ ! -f "$p" ]; then echo "$p is not a regular file"; return; fi
+    if [ "$(nlink "$p")" != 1 ]; then echo "$p has other hard links"; return; fi
+  done
+}
+
 mac_rex_step() {
-  local config="$REX_CONFIG_FILE" rex
+  local config="$REX_CONFIG_FILE" plugin rex class=0 problem=""
+  plugin="$(dirname "$config")/plugins/leaf/init.lua"
   if [ -L "$config" ]; then
     say "$config is a symlink; not adding Leaf's block through it (./dot rex config refuses it too)" >&2
     [ "$MODE" = --dry-run ] && return 0
     return 1
   fi
-  if [ -f "$config" ] && grep -Fq -- "$LEAF_BEGIN" "$config"; then
-    say "Leaf's Rex block is already in $config; ./dot rex config keeps it."
-    return 0
-  fi
-  if [ ! -f "$config" ]; then
+  if [ ! -e "$config" ]; then
     say "Rex palette: $config doesn't exist yet; run ./dot rex config --apply, then ./dot leaf --apply."
     return 0
   fi
-  if [ "$MODE" = --check ]; then
+  perl "$LEAF_LIB" classify "$config" "$(dirname "$config")" "$HOME" >/dev/null 2>&1 || class=$?
+  case "$class" in
+    0) say "Leaf's Rex block is already in $config; ./dot rex config keeps it."; return 0 ;;
+    10) ;;
+    11) problem="Leaf's block in $config is malformed (not exactly what leaf rex install writes here, once, at the end); fix it with ./dot rex config (see docs/leaf.md)" ;;
+    12) problem="$config is not valid UTF-8 (Leaf would read it as empty and overwrite it)" ;;
+    *) problem="can't read $config" ;;
+  esac
+  if [ -z "$problem" ] && [ "$MODE" = --check ]; then
     say "Rex palette: Leaf's block is not in $config (./dot leaf --apply runs leaf rex install)."
     return 0
+  fi
+  [ -n "$problem" ] || problem="$(leaf_write_problem "$config" "$plugin")"
+  if [ -n "$problem" ]; then
+    say "Rex palette: $problem; not running leaf rex install." >&2
+    [ "$MODE" = --dry-run ] && return 0
+    return 1
   fi
   rex="$(rex_cli)"
   if [ -z "$rex" ]; then
