@@ -10,7 +10,7 @@
 #      verified commit, then apply the Pi baseline — guarded so live files with
 #      local changes are never replaced — and its packages, and check it
 #   4. apply + check the Mac Rex image-paste config (Mac only)
-#   5. run cheap read-only checks (rex-safe-upgrade install, rexboard)
+#   5. run cheap read-only checks (rex-safe-upgrade install, rexboard, leaf)
 #
 # Never stashes, resets, or forces; never passes --force to installers; never
 # restarts Rex or touches running agent sessions (they keep the old Pi until
@@ -65,8 +65,9 @@ Bring this machine up to date:
              local changes
   Rex        Mac only: ./dot rex config --apply, then --check (needs the public
              repo, plus the private one when a private overlay exists); files
-             that differ need manual review. ./dot rex install --check when
-             installed
+             that differ need manual review (Leaf's managed block at the
+             end of init.lua is machine-local, not a difference).
+             ./dot rex install --check when installed
 
   --dry-run  Read-only: behind/ahead from the cached remote-tracking refs (no
              fetch), apply previews and read-only checks; never launches Pi
@@ -909,6 +910,16 @@ case "$rexboard_rc" in
   0) say_ok "rexboard check — $(summary '^rexboard')" ;;
   3) say_skip "rexboard: not installed (./dot rexboard --apply to opt in)" ;;
   *) say_warn "rexboard check failed (exit $rexboard_rc) — see ./dot rexboard and docs/rexboard.md"
+     log_lines | indent ;;
+esac
+# Leaf: read-only check only. Update never installs or replaces it, and never
+# runs leaf rex install (./dot leaf --apply is opt-in).
+leaf_rc=0
+capture in_home "$DOT" leaf --check || leaf_rc=$?
+case "$leaf_rc" in
+  0) say_ok "leaf check — $(summary '^leaf')" ;;
+  3) say_skip "leaf: not installed (./dot leaf --apply to opt in)" ;;
+  *) say_warn "leaf check failed (exit $leaf_rc) — see ./dot leaf and docs/leaf.md"
      log_lines | indent ;;
 esac
 

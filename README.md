@@ -152,6 +152,7 @@ private-endpoint patterns you want `./dot pi doctor` to reject in
 | `scripts/rex-safe-upgrade.py`, `templates/pi-rex/`, `scripts/setup-rex-safe-upgrade.sh` | Restart Rex onto a new version once no agent's work would be lost, and list each agent's resume command (`./dot rex ...`, `docs/rex-safe-upgrade.md`) |
 | `scripts/rex-status-smoke.py` | Live check that Rex shows Pi as blocked while `ask_user_question` waits (`./dot rex status-smoke`, `docs/pi-rex-status.md`) |
 | `config/rexboard/release.pins`, `scripts/setup-rexboard.sh` | rexboard, an attention board for agent panes across Rex hosts (Mac: Brewfile; Linux: pinned, checksum-verified; `./dot rexboard`, `docs/rexboard.md`) |
+| `config/leaf/release.pins`, `scripts/setup-leaf.sh` | Leaf, a terminal document/diff reader with a Rex palette plugin (Mac + Linux: pinned, checksum-verified; `./dot leaf`, `docs/leaf.md`) |
 | `config/hunk/config.toml` | Hunk diff-review TUI defaults (copied to `~/.config/hunk/`) |
 | `config/ghostty/config` | Ghostty terminal config (copied to `~/Library/Application Support/com.mitchellh.ghostty/`) |
 | `server/` | VPS memory guardrails (systemd drop-ins, zram, sysctl) + Herdr helper scripts |
@@ -428,6 +429,16 @@ your Rex hosts by what needs you. The Mac gets it from the `Brewfile`; Linux
 installs a pinned, checksum-verified release with `./dot rexboard --apply`.
 Run `rexboard`. See [`docs/rexboard.md`](docs/rexboard.md).
 
+## Leaf
+
+[Leaf](https://github.com/DeepanshuMishraa/leaf) reads documents and diffs in
+a terminal pane and adds **Leaf: …** actions to Rex's command palette. Every
+machine installs a pinned, checksum-verified release with `./dot leaf
+--apply`: on the Mac that also runs `leaf rex install` once, and on Linux it
+links `/usr/local/bin/leaf` (as root) so remote panes never fall back to a
+`cargo` build. `./dot rex config` keeps Leaf's block in `init.lua`. See
+[`docs/leaf.md`](docs/leaf.md).
+
 ## Manual Steps After Setup
 
 1. Set terminal font to **MesloLGS NF** for proper icons
@@ -511,10 +522,12 @@ Run `rexboard`. See [`docs/rexboard.md`](docs/rexboard.md).
    `./dot rex config --apply` then `--check`. Existing files that differ
    are reported as needing manual review (`./dot rex config`, then `--force`);
    update never passes `--force` and never restarts Rex (run `rex config
-   reload` yourself). Linux reports "skipped (Mac only)". `./dot rex install
-   --check` runs wherever rex-safe-upgrade is installed. `./dot rexboard
-   --check` runs everywhere and is read-only: not installed is a skip, a
-   differing binary a warning; update never installs or replaces rexboard.
+   reload` yourself). Leaf's managed block at the end of `init.lua` is
+   machine-local and never counts as a difference. Linux reports "skipped
+   (Mac only)". `./dot rex install --check` runs wherever rex-safe-upgrade is
+   installed. `./dot rexboard --check` and `./dot leaf --check` run
+   everywhere and are read-only: not installed is a skip, anything else wrong
+   a warning; update never installs or replaces rexboard or Leaf.
 
 When a repo is skipped or not verified, or its fetch fails, the applies that
 depend on it are skipped with a `!` line; read-only checks still run.

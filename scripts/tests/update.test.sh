@@ -205,6 +205,14 @@ case "$*" in
       differs) echo "rexboard at /x/rexboard differs from the pinned 0.36.0 build (rexboard 0.37.0)" >&2; exit 1 ;;
       *) echo "rexboard 0.37.0 installed with Homebrew (vanducng/tap/rexboard); Homebrew manages its version." ;;
     esac ;;
+  "leaf --check")
+    case "${STUB_LEAF:-match}" in
+      missing) echo "leaf is not installed at /x/leaf (./dot leaf --apply)"; exit 3 ;;
+      nopath) echo "leaf at /x/leaf matches the pinned 0.20.2 build."
+              echo "leaf is not on the default PATH (/usr/local/bin); Leaf's Rex plugin would fall back to cargo install" >&2; exit 1 ;;
+      *) echo "leaf at /x/leaf matches the pinned 0.20.2 build."
+         echo "Leaf's Rex block is already in /x/init.lua; ./dot rex config keeps it." ;;
+    esac ;;
 esac
 EOF
 chmod +x "$STUB_DOT" || die "chmod"
@@ -329,7 +337,8 @@ rex config --dry-run
 rex config --apply
 rex config --check
 rex install --check
-rexboard --check"
+rexboard --check
+leaf --check"
 if [ "$RC" = 0 ] && [ "$(head_of "$TMP/public")" = "$(upstream_of "$TMP/public")" ] \
   && [ "$(head_of "$TMP/private")" = "$(upstream_of "$TMP/private")" ] \
   && has "fast-forwarded 1 commit" && has "fast-forwarded 2 commits" \
@@ -353,7 +362,7 @@ fi
   && ok "every Pi command gets the one resolved, absolute baseline path" \
   || { bad "every Pi command gets the one resolved, absolute baseline path"; sed 's/^/       /' "$TMP/calls.bundle"; }
 has "✓" && has "Repos" && has "Pi config" && has "Rex" \
-  && grep -Eq '^Summary: 10 ok, 0 warnings, 0 failed, 0 skipped' "$OUT" \
+  && grep -Eq '^Summary: 11 ok, 0 warnings, 0 failed, 0 skipped' "$OUT" \
   && ok "one line per step with section headers and a summary line" \
   || bad "one line per step with section headers and a summary line"
 has "3 managed files; 1 differ" && has "    drift  .pi/agent/example.ts" && ! has "Pi CLI: 1.6.0 (minimum" \
@@ -601,7 +610,7 @@ run_update
 if [ "$RC" = 0 ] && has "NEW-UPDATER-RAN --internal-apply-phase" \
   && [ "$(grep -c 'fast-forwarded' "$OUT")" = 2 ] && [ "$(grep -c ' fetch' "$TMP/gitlog")" = 2 ] \
   && [ "$(count_calls "pi config apply --apply")" = 1 ] && called "rex config --apply" \
-  && [ "$(grep -c '^Pi config' "$OUT")" = 1 ] && grep -Eq '^Summary: 10 ok, 0 warnings' "$OUT" \
+  && [ "$(grep -c '^Pi config' "$OUT")" = 1 ] && grep -Eq '^Summary: 11 ok, 0 warnings' "$OUT" \
   && [ "$(grep -c '^pi-cli update' "$TMP/calls")" = 1 ]; then
   ok "an upstream change to the updater re-execs the new updater for the apply phase only"
 else bad "an upstream change to the updater re-execs the new updater for the apply phase only"; show_calls; fi
@@ -639,7 +648,7 @@ fresh
 STUB_PI_UPDATE_FAIL=1 run_update
 if [ "$RC" = 0 ] && has "! Pi CLI update failed (exit 1)" && has "    Error: Could not determine latest pi version" \
   && called "pi config apply --apply" && called "pi config packages --apply" \
-  && grep -Eq '^Summary: 9 ok, 1 warning, 0 failed' "$OUT"; then
+  && grep -Eq '^Summary: 10 ok, 1 warning, 0 failed' "$OUT"; then
   ok "Pi CLI: a failed update is a warning and the run continues (the apply version gate decides)"
 else bad "Pi CLI: a failed update is a warning and the run continues (the apply version gate decides)"; show_calls; fi
 
@@ -1191,6 +1200,24 @@ if [ "$RC" = 0 ] && has "needs manual review (./dot rex config, then --force)" &
   ok "real installer: a real run leaves a differing init.lua alone and installs nothing"
 else bad "real installer: a real run leaves a differing init.lua alone and installs nothing"; show_calls; fi
 
+# Leaf appends its managed block to the live init.lua and rewrites its open line.
+fresh
+STUB_REAL_REX=1 run_update
+leaf_block='-- >>> leaf >>>
+-- Managed by `leaf rex install`; `leaf rex uninstall` removes it.
+-- plugin: 0123456789abcdef
+dofile("/x/plugins/leaf/init.lua").setup({ bin = { "/x/leaf" } })
+-- open: document diff
+-- <<< leaf <<<'
+printf '\n%s\n' "$leaf_block" >> "$HOME/.config/rex/init.lua" || die "leaf block"
+cp "$HOME/.config/rex/init.lua" "$TMP/leaf-init.lua" || die "leaf copy"
+reset_calls
+STUB_REAL_REX=1 run_update
+if [ "$RC" = 0 ] && has "✓ image paste config apply" && has "✓ image paste config check" && ! has "needs manual review" \
+  && cmp -s "$TMP/leaf-init.lua" "$HOME/.config/rex/init.lua" && [ ! -e "$HOME/.local/state/dotfiles/rex-backups" ]; then
+  ok "real installer: Leaf's block in init.lua survives update and is not drift"
+else bad "real installer: Leaf's block in init.lua survives update and is not drift"; show_calls; fi
+
 # --- 9: platform handling --------------------------------------------------------
 fresh
 STUB_UNAME=Linux run_update
@@ -1230,6 +1257,26 @@ STUB_REXBOARD=differs run_update --dry-run
 if [ "$RC" = 0 ] && has "! rexboard check failed (exit 1)" && [ "$(count_calls "rexboard --check")" = 1 ]; then
   ok "rexboard: --dry-run runs the same read-only check"
 else bad "rexboard: --dry-run runs the same read-only check"; fi
+
+# --- 9c: Leaf is checked read-only, never installed, replaced, or rex-installed ------
+fresh
+run_update
+if [ "$RC" = 0 ] && has "✓ leaf check — leaf at /x/leaf matches the pinned 0.20.2 build." \
+  && [ "$(count_calls "leaf --check")" = 1 ] && ! grep -q '^leaf --apply' "$TMP/calls"; then
+  ok "leaf: an installed leaf passes a read-only check (never --apply)"
+else bad "leaf: an installed leaf passes a read-only check (never --apply)"; show_calls; fi
+fresh
+STUB_LEAF=missing run_update
+if [ "$RC" = 0 ] && has "- leaf: not installed (./dot leaf --apply to opt in)" \
+  && ! grep -q '^leaf --apply' "$TMP/calls" && ! has "! leaf"; then
+  ok "leaf: not installed is a skip, not a warning, and installs nothing"
+else bad "leaf: not installed is a skip, not a warning, and installs nothing"; fi
+fresh
+STUB_LEAF=nopath STUB_UNAME=Linux run_update
+if [ "$RC" = 0 ] && has "! leaf check failed (exit 1)" && has "not on the default PATH" \
+  && ! grep -q '^leaf --apply' "$TMP/calls" && grep -Eq '^Summary: .*1 warning, 0 failed' "$OUT"; then
+  ok "leaf: not resolving on the Linux default PATH is a warning and changes nothing"
+else bad "leaf: not resolving on the Linux default PATH is a warning and changes nothing"; fi
 
 # --- 10: failures ------------------------------------------------------------------
 fresh
