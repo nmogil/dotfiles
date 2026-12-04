@@ -2,6 +2,8 @@
 # Opt-in Mac Rex config installer. Never restarts Rex or touches agent sessions.
 # The source and destination trees must be trusted and not modified while this
 # runs (see docs/rex-image-paste.md); symlinks inside them are refused.
+# Leaf's managed block at the end of the live init.lua is machine-local: it is
+# left out of the comparison and kept on apply (see docs/leaf.md).
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SOURCE="$ROOT/config/rex"
@@ -28,6 +30,45 @@ for arg in "$@"; do
 done
 
 lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+
+STAGE='' PARTIAL='' LEAF_MERGED='' LEAF_SNAPSHOT=''
+cleanup() {
+  [ -z "$STAGE" ] || rm -rf "$STAGE"
+  [ -z "$PARTIAL" ] || rm -f "$PARTIAL"
+  [ -z "$LEAF_MERGED" ] || rm -f "$LEAF_MERGED"
+  [ -z "$LEAF_SNAPSHOT" ] || rm -f "$LEAF_SNAPSHOT"
+}
+trap cleanup EXIT
+
+# `leaf rex install` appends this block to the live init.lua and Leaf rewrites
+# its "-- open:" line whenever it opens something. Only the exact shape Leaf
+# writes, once, at the very end of the file, is machine-local; anything else
+# (a stray or repeated marker, an extra line, a carriage return, which Lua
+# also ends a comment on) stays drift.
+#   perl -e "$LEAF_PERL" block <live>         exit 0 well-formed (prints it),
+#                                             1 no marker, 2 malformed
+#   perl -e "$LEAF_PERL" merge <live> <repo>  prints <repo> with <live>'s block
+#                                             appended the way Leaf appends it
+# shellcheck disable=SC2016
+LEAF_PERL='
+use strict; use warnings;
+my ($mode, $live, $repo) = @ARGV;
+my ($begin, $end) = ("-- >>> leaf >>>", "-- <<< leaf <<<");
+sub slurp { open(my $fh, "<:raw", $_[0]) or exit 3; local $/; my $c = <$fh>; defined $c ? $c : "" }
+my $c = slurp($live);
+exit 1 if index($c, $begin) < 0 && index($c, $end) < 0;
+my $q = qr/"(?:[^"\\\n\r]|\\[^\n\r])*"/;
+$c =~ /\A((?:.*\n)?)(\Q$begin\E\n-- Managed by `leaf rex install`; `leaf rex uninstall` removes it\.\n-- plugin: [0-9a-f]{16}\ndofile\($q\)\.setup\(\{ bin = \{ $q \} \}\)\n-- open: [^\n\r]*\n\Q$end\E\n)\z/s or exit 2;
+my $block = $2;
+my $begins = () = $c =~ /\Q$begin\E/g;
+my $ends = () = $c =~ /\Q$end\E/g;
+exit 2 unless $begins == 1 && $ends == 1;
+binmode STDOUT;
+if ($mode eq "block") { print $block; exit 0 }
+my $r = slurp($repo);
+$r =~ s/\n+\z//;
+print(($r =~ /\S/ ? "$r\n\n" : "") . $block);
+'
 
 # Reserved destination names: the machine-local transfer allowlist is never installed
 # or overwritten, whether it would arrive from the overlay or as the config file itself.
@@ -120,6 +161,40 @@ for relative in "${rels[@]}"; do
     directory="$(dirname "$directory")"
   done
 done
+# Leaf's block in the live config (rels[0]): compare and install the public
+# config with that block appended, exactly as Leaf appends it.
+LEAF_BLOCK=0
+config_target="$DEST/$CONFIG_NAME"
+if [ -f "$config_target" ] && [ ! -L "$config_target" ]; then
+  leaf_rc=0
+  perl -e "$LEAF_PERL" block "$config_target" >/dev/null || leaf_rc=$?
+  case "$leaf_rc" in
+    0) LEAF_BLOCK=1
+       printf 'Leaf block in %s: machine-local; kept, not compared\n' "$config_target" ;;
+    1) ;;
+    2) printf 'Leaf block in %s is malformed, repeated, or not at the end; it counts as drift\n' "$config_target" ;;
+    *) echo "Cannot read $config_target" >&2; exit 1 ;;
+  esac
+fi
+if [ "$LEAF_BLOCK" = 1 ] && [ "$MODE" = apply ]; then
+  # Dry-run and check write nothing, not even temp files; apply stages the
+  # merged config and remembers the live file it came from.
+  LEAF_SNAPSHOT="$(mktemp "${TMPDIR:-/tmp}/rex-config-live.XXXXXX")"
+  LEAF_MERGED="$(mktemp "${TMPDIR:-/tmp}/rex-config-leaf.XXXXXX")"
+  cp "$config_target" "$LEAF_SNAPSHOT"
+  cp -p "${srcs[0]}" "$LEAF_MERGED"  # installed with the public file's mode
+  perl -e "$LEAF_PERL" merge "$LEAF_SNAPSHOT" "${srcs[0]}" > "$LEAF_MERGED" \
+    || { echo "$config_target changed while reading Leaf's block; nothing installed. Rerun." >&2; exit 1; }
+  srcs[0]="$LEAF_MERGED"
+fi
+# matches_source <index> <target>: true when target already holds what rels[index] installs.
+matches_source() {
+  if [ "$1" = 0 ] && [ "$LEAF_BLOCK" = 1 ] && [ -z "$LEAF_MERGED" ]; then
+    perl -e "$LEAF_PERL" merge "$2" "${srcs[0]}" | cmp -s - "$2"
+  else
+    cmp -s "${srcs[$1]}" "$2"
+  fi
+}
 changes=()
 change_sources=()
 for i in "${!rels[@]}"; do
@@ -129,7 +204,7 @@ for i in "${!rels[@]}"; do
   if [ -e "$target" ] && [ ! -f "$target" ]; then
     echo "Not a regular file: $target" >&2; exit 1
   fi
-  if [ ! -f "$target" ] || ! cmp -s "${srcs[$i]}" "$target"; then
+  if [ ! -f "$target" ] || ! matches_source "$i" "$target"; then
     change_sources+=("${srcs[$i]}")
     changes+=("$relative")
     if [ "$MODE" = apply ] && [ -f "$target" ] && [ "$FORCE" != 1 ]; then
@@ -172,8 +247,6 @@ if [ "$MODE" = apply ]; then
   # Stage the merged result (existing destination files that remain, plus every
   # planned file) and validate it before anything in DEST changes.
   STAGE="$(mktemp -d "${TMPDIR:-/tmp}/rex-config-stage.XXXXXX")"
-  PARTIAL=''
-  trap 'rm -rf "$STAGE"; [ -z "$PARTIAL" ] || rm -f "$PARTIAL"' EXIT
   [ ! -d "$DEST" ] || cp -RP "$DEST/." "$STAGE/"
   for i in "${!rels[@]}"; do
     mkdir -p "$(dirname "$STAGE/${rels[$i]}")"
@@ -186,6 +259,10 @@ if [ "$MODE" = apply ]; then
   fi
 fi
 if [ "$MODE" = apply ] && [ "${#changes[@]}" -gt 0 ]; then
+  if [ -n "$LEAF_SNAPSHOT" ] && ! cmp -s "$LEAF_SNAPSHOT" "$config_target"; then
+    echo "$config_target changed while applying (Leaf rewrites its block when it opens something); nothing installed. Rerun." >&2
+    exit 1
+  fi
   umask 077
   backup=''
   for i in "${!changes[@]}"; do

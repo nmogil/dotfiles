@@ -39,7 +39,9 @@ Existing identical files are left untouched. Differing files fail before any
 copy; review the diff before choosing `--apply --force`, which backs up changed
 files under `~/.local/state/dotfiles/rex-backups/`. Unrelated files are preserved,
 and symlink destinations are refused. The initial installation had no existing
-Rex `init.lua` to merge.
+Rex `init.lua` to merge. Leaf's managed block at the end of the live `init.lua`
+is the one exception to byte-for-byte comparison: it is machine-local, kept on
+apply, and not drift (see `docs/leaf.md`).
 
 This Rex config is opt-in, not automatically applied by the OS setup scripts.
 For updates, review the new upstream revision and refresh its vendored files,
