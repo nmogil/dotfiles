@@ -456,24 +456,28 @@ class RexConfigTest(unittest.TestCase):
                 self.assertNotEqual(block, good)
                 self.assert_drift_never_evaluated(self.leaf_appended(self.repo_init(), block).encode())
 
-    def test_leaf_block_whose_plugin_is_a_link_is_drift_and_never_evaluated(self):
-        evil = self.home/'evil.lua'
-        for link in ('plugins/leaf/init.lua', 'plugins/leaf', 'plugins'):
-            with self.subTest(link):
-                shutil.rmtree(self.config, ignore_errors=True)
-                shutil.rmtree(self.home/'.local', ignore_errors=True)
-                shutil.rmtree(self.home/'evil-tree', ignore_errors=True)
-                self.run_setup('--apply')
-                block = self.leaf_block()
-                evil.write_text(self.EVIL)
-                tree = self.home/'evil-tree/plugins/leaf'
-                tree.mkdir(parents=True)
-                (tree/'init.lua').write_text(self.EVIL)
-                target = {'plugins/leaf/init.lua': evil, 'plugins/leaf': tree, 'plugins': tree.parent}[link]
-                shutil.rmtree(self.config/'plugins')
-                (self.config/link).parent.mkdir(parents=True, exist_ok=True)
-                (self.config/link).symlink_to(target)
-                self.assert_drift_never_evaluated(self.leaf_appended(self.repo_init(), block).encode())
+    def test_validation_never_loads_the_leaf_plugin(self):
+        # A valid block whose plugin fails if anything loads it: every mode must
+        # still pass, because validation never sees Leaf's block or plugin.
+        self.run_setup('--apply')
+        block = self.leaf_block()
+        (self.config/'plugins/leaf/init.lua').write_text(self.EVIL)
+        live = self.leaf_appended(self.repo_init(), block)
+        (self.config/'init.lua').write_text(live)
+        outputs = []
+        for args in ((), ('--check',), ('--apply',)):
+            result = self.run_setup(*args)
+            outputs.append(result.stdout + result.stderr)
+        self.assertEqual((self.config/'init.lua').read_text(), live)
+        mine = self.leaf_appended('rex.bind("cmd+d", "pane.split")\n', block)
+        (self.config/'init.lua').write_text(mine)
+        result = self.run_setup('--apply', '--force')
+        outputs.append(result.stdout + result.stderr)
+        self.assertEqual((self.config/'init.lua').read_text(), live)
+        result = self.run_setup('--check')
+        outputs.append(result.stdout + result.stderr)
+        for output in outputs:
+            self.assertNotIn('LEAF_EVIL_EVALUATED', output)
 
     def test_leaf_block_in_invalid_utf8_counts_as_drift(self):
         self.run_setup('--apply')
@@ -514,6 +518,7 @@ class RexConfigStubRexTest(unittest.TestCase):
             'grep -o \'dofile("[^"]*")\' "$file" | sed \'s/^dofile("//; s/")$//\' | while read -r p; do\n'
             '  if [ -f "$p" ] && [ ! -L "$p" ]; then echo "loads $p" >> "$STUB_LOG"; else echo "missing $p" >> "$STUB_LOG"; fi\n'
             'done\n'
+            '[ ! -e "$(dirname "$file")/plugins/leaf" ] || echo "staged plugins/leaf beside $file" >> "$STUB_LOG"\n'
             'if [ -n "${STUB_APPEND:-}" ] && [ "$file" != "$STUB_LIVE" ] && [ ! -e "$STUB_APPEND.done" ]; then\n'
             '  mkdir -p "$(dirname "$STUB_LIVE")" && cat "$STUB_APPEND" >> "$STUB_LIVE" && touch "$STUB_APPEND.done"\n'
             'fi\n')
@@ -540,24 +545,20 @@ class RexConfigStubRexTest(unittest.TestCase):
                 '-- open: idle\n'
                 '-- <<< leaf <<<\n')
 
-    def test_staged_validation_loads_the_staged_leaf_plugin_not_the_live_one(self):
+    def test_validation_never_names_or_stages_the_leaf_plugin(self):
         self.config.mkdir(parents=True)
         block = self.leaf_block()
-        live = '-- mine\n\n' + block
-        (self.config/'init.lua').write_text(live)
+        (self.config/'init.lua').write_text('-- mine\n\n' + block)
         self.run_setup('--apply', '--force')
         repo = (ROOT/'config/rex/init.lua').read_text().rstrip('\n')
         self.assertEqual((self.config/'init.lua').read_text(), repo + '\n\n' + block)
+        self.run_setup('--check')
         lines = self.log.read_text().splitlines()
-        staged = [l.split(' ', 1)[1] for l in lines if l.startswith('check ') and l != f'check {self.config}/init.lua']
-        self.assertEqual(len(staged), 1, lines)
-        stage_dir = str(Path(staged[0]).parent)
-        # TMPDIR may end in a slash, so compare normalized paths.
-        loads = [(l.split(' ', 1)[0], os.path.normpath(l.split(' ', 1)[1]))
-                 for l in lines if l.startswith(('loads ', 'missing '))]
-        staged_plugin = os.path.normpath(f'{stage_dir}/plugins/leaf/init.lua')
-        self.assertEqual(loads[0], ('loads', staged_plugin), 'the staged check loads the staged plugin')
-        self.assertEqual(loads[1:], [('loads', str(self.config/'plugins/leaf/init.lua'))])
+        checked = [l.split(' ', 1)[1] for l in lines if l.startswith('check ')]
+        self.assertGreaterEqual(len(checked), 2, lines)
+        self.assertNotIn(str(self.config/'init.lua'), [os.path.normpath(c) for c in checked])
+        self.assertEqual([l for l in lines if not l.startswith('check ')], [],
+                         'no checked file loads a plugin or has plugins/leaf beside it')
 
     def test_init_lua_created_during_apply_is_not_overwritten(self):
         self.append.write_text(self.leaf_block())

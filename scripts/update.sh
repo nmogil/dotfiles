@@ -71,7 +71,9 @@ Bring this machine up to date:
 
   --dry-run  Read-only: behind/ahead from the cached remote-tracking refs (no
              fetch), apply previews and read-only checks; never launches Pi
-             (versions come from package.json); writes nothing to the repos or temp files (output is kept in memory)
+             (versions come from package.json); writes nothing to the repos, and
+             keeps its own output in memory (the Rex config check validates a
+             private temp copy of the repo-managed files, removed on exit)
   --fetch    With --dry-run: fetch the tracked upstream branch first, which
              updates only its remote-tracking ref (never branches or worktrees)
   -y, --yes  Apply the Pi baseline even over live files with local changes

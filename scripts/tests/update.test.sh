@@ -1213,12 +1213,20 @@ dofile(\"$HOME/.config/rex/plugins/leaf/init.lua\").setup({ bin = { \"$HOME/.loc
 mkdir -p "$HOME/.config/rex/plugins/leaf" && echo 'return {}' > "$HOME/.config/rex/plugins/leaf/init.lua" || die "leaf plugin"
 printf '\n%s\n' "$leaf_block" >> "$HOME/.config/rex/init.lua" || die "leaf block"
 cp "$HOME/.config/rex/init.lua" "$TMP/leaf-init.lua" || die "leaf copy"
+# This Rex stub records every file it is asked to validate that names Leaf.
+printf '#!/bin/sh\nfor a; do f="$a"; done\n! grep -q "leaf" "$f" 2>/dev/null || echo "$f" >> "%s/rex-leaf-checks"\n' "$TMP" \
+  > "$TMP/bin/rex-log" && chmod +x "$TMP/bin/rex-log" || die "rex-log"
+rm -f "$TMP/rex-leaf-checks"
 reset_calls
-STUB_REAL_REX=1 run_update
-if [ "$RC" = 0 ] && has "✓ image paste config apply" && has "✓ image paste config check" && ! has "needs manual review" \
+STUB_REAL_REX=1 TEST_REX_BIN="$TMP/bin/rex-log" run_update --dry-run
+dry_rc="$RC"
+STUB_REAL_REX=1 TEST_REX_BIN="$TMP/bin/rex-log" run_update
+if [ "$dry_rc" = 0 ] && [ "$RC" = 0 ] && has "✓ image paste config apply" && has "✓ image paste config check" && ! has "needs manual review" \
   && cmp -s "$TMP/leaf-init.lua" "$HOME/.config/rex/init.lua" && [ ! -e "$HOME/.local/state/dotfiles/rex-backups" ]; then
   ok "real installer: Leaf's block in init.lua survives update and is not drift"
 else bad "real installer: Leaf's block in init.lua survives update and is not drift"; show_calls; fi
+[ ! -e "$TMP/rex-leaf-checks" ] && ok "real installer: update (and --dry-run) never asks Rex to validate Leaf's block" \
+  || { bad "real installer: update (and --dry-run) never asks Rex to validate Leaf's block"; cat "$TMP/rex-leaf-checks"; }
 sed "s#\"$HOME/.local/bin/leaf\"#\"/tmp/leaf\"#" "$TMP/leaf-init.lua" > "$HOME/.config/rex/init.lua" || die "substituted block"
 cp "$HOME/.config/rex/init.lua" "$TMP/leaf-init.lua" || die "leaf copy"
 reset_calls
