@@ -184,6 +184,11 @@ not_leafs "Leaf's block missing its last line" '/**
  * Installed by `leaf agent setup`. Delete this file to remove it.
  */
 '
+not_leafs "Leaf's block truncated after its fifth line" "$(printf '%s\n' "$UPSTREAM_HEAD" | head -n 5)"
+not_leafs "Leaf's block with a wrong sixth line" "$(printf '%s\n' "$UPSTREAM_HEAD" | head -n 5)
+ **/
+export default function (pi) {}
+"
 not_leafs "Leaf's block with CRLF line ends" "$(printf '%s' "$UPSTREAM_TEXT" | sed 's/$/\r/')"
 
 # --- profile paths ------------------------------------------------------------------------
@@ -217,9 +222,13 @@ backup="$(find "$H/.local/state/dotfiles/leaf-backups" -mindepth 1 -maxdepth 1 -
 sed -n '/^## Updating the pin/,/^## /p' "$ROOT/docs/leaf.md" | grep -Fq './dot leaf pi --apply --force' \
   && ok "docs/leaf.md: after a pin bump, review the skill drift, then ./dot leaf pi --apply --force" \
   || bad "docs/leaf.md: after a pin bump, review the skill drift, then ./dot leaf pi --apply --force"
-if grep -n 'not even temp files\|not even transient temp files' "$ROOT/README.md" "$ROOT/AGENTS.md"; then
-  bad "README and AGENTS no longer claim ./dot update --dry-run writes no temp files at all"
-else ok "README and AGENTS no longer claim ./dot update --dry-run writes no temp files at all"; fi
+if grep -n 'not even temp files\|not even transient temp files' "$ROOT/README.md" "$ROOT/AGENTS.md" "$ROOT/scripts/update.sh"; then
+  bad "README, AGENTS and update.sh no longer claim ./dot update --dry-run writes no temp files at all"
+else ok "README, AGENTS and update.sh no longer claim ./dot update --dry-run writes no temp files at all"; fi
+# update applies the Pi baseline into ~/.pi; only the Leaf checks promise not to write there.
+if tr '\n' ' ' < "$ROOT/README.md" | tr -s ' ' | grep -Eq 'update never installs or replaces rexboard or Leaf, or writes into'; then
+  bad "README limits the no-writes-into-~/.pi promise to the Leaf checks"
+else ok "README limits the no-writes-into-~/.pi promise to the Leaf checks"; fi
 
 # --- links and odd files are refused -----------------------------------------------------
 refused() {  # refused <name> <setup-fn>: --apply --force fails and the outside file is untouched

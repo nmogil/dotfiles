@@ -38,12 +38,14 @@ AGENTS_DIR="$HOME/.agents"
 SKILLS_DIR="$AGENTS_DIR/skills"
 SKILLS="leaf leaf-plan leaf-review leaf-config leaf-sim"
 LEAF="$HOME/.local/bin/leaf"
-# The first lines of Leaf's integrations/pi/leaf-margin.ts (v0.20.2).
+# The opening comment block of Leaf's integrations/pi/leaf-margin.ts (v0.20.2),
+# all six lines.
 UPSTREAM_HEADER='/**
  * leaf-margin: hand plans and changes to the person for review in leaf.
  *
  * Installed by `leaf agent setup`. Delete this file to remove it.
- * Run `leaf agent setup` again to refresh it; edit a copy rather than this file.'
+ * Run `leaf agent setup` again to refresh it; edit a copy rather than this file.
+ */'
 
 usage() {
   cat <<'EOF'
@@ -196,7 +198,7 @@ for name in $SKILLS; do
 done
 remove_upstream=0
 if [ -e "$UPSTREAM" ]; then
-  if [ "$(head -n 5 "$UPSTREAM")" = "$UPSTREAM_HEADER" ]; then
+  if [ "$(head -n 6 "$UPSTREAM")" = "$UPSTREAM_HEADER" ]; then
     say "Leaf's leaf-margin.ts: installed ($UPSTREAM); it registers the review tools in every session, so --apply removes it (backed up)"
     remove_upstream=1
   else

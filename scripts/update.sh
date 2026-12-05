@@ -145,8 +145,8 @@ indent() {
   done
 }
 
-# Command output is kept in memory (LOG), never in files: a dry run writes
-# nothing, not even transient temp files.
+# Command output is kept in memory (LOG), never in files: update itself writes
+# no temp files. Child checks may use their own temp directory (see --help).
 LOG=""
 capture() { LOG="$("$@" 2>&1 < /dev/null)"; }
 log_lines() { [ -z "$LOG" ] || printf '%s\n' "$LOG"; }

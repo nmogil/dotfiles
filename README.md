@@ -530,7 +530,8 @@ tmux or Herdr) and skills. See [`docs/leaf.md`](docs/leaf.md).
    installed. `./dot rexboard --check`, `./dot leaf --check` and `./dot leaf
    pi --check` run everywhere and are read-only: not installed is a skip,
    anything else wrong a warning; update never installs or replaces rexboard
-   or Leaf, or writes into `~/.pi` or `~/.agents`.
+   or Leaf, and the Leaf checks never write into `~/.pi` or `~/.agents` (only
+   `./dot leaf pi --apply` does).
 
 When a repo is skipped or not verified, or its fetch fails, the applies that
 depend on it are skipped with a `!` line; read-only checks still run.

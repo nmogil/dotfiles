@@ -202,9 +202,8 @@ The dotfiles own this instead:
   Leaf treats them as not its own and never rewrites them; a pin bump updates
   them through `./dot leaf pi --apply`.
 - **Leaf's own extension:** `--apply` removes `extensions/leaf-margin.ts`
-  (after a backup) only when the file starts with the exact opening comment
-  block Leaf v0.20.2 writes, `/**` through "edit a copy rather than this
-  file.", so the two tool sets never both load. Any other file there (the same
+  (after a backup) only when the file starts with the exact six-line opening
+  comment block Leaf v0.20.2 writes, `/**` through its closing ` */`, so the two tool sets never both load. Any other file there (the same
   words in a string or another comment, a blank line first, CRLF line ends) is
   refused, even with `--force`.
 - `PI_CODING_AGENT_DIR` must be an absolute path: `./dot update` and doctor run
