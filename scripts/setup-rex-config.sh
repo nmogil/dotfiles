@@ -138,7 +138,7 @@ config_target="$DEST/$CONFIG_NAME"
 REPO_INIT="${srcs[0]}"
 # Apply decides everything about init.lua from one snapshot of it (or of its
 # absence) and refuses to replace it if it no longer matches: Leaf rewrites it
-# whenever it opens something. Dry-run and check write nothing, not even temp files.
+# whenever it opens something. Dry-run writes nothing, not even temp files.
 LIVE_EXISTED=0
 leaf_source="$config_target"
 if [ "$MODE" = apply ]; then

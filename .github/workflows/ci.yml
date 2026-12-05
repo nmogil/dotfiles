@@ -39,7 +39,7 @@ jobs:
 
       - name: shellcheck (dot update)
         if: runner.os == 'Linux'
-        run: shellcheck -x --severity=warning scripts/update.sh scripts/tests/update.test.sh scripts/setup-rexboard.sh scripts/tests/rexboard.test.sh scripts/setup-leaf.sh scripts/tests/leaf.test.sh scripts/lib/pi-cli.sh scripts/tests/pi-version.test.sh
+        run: shellcheck -x --severity=warning scripts/update.sh scripts/tests/update.test.sh scripts/setup-rexboard.sh scripts/tests/rexboard.test.sh scripts/setup-leaf.sh scripts/tests/leaf.test.sh scripts/setup-leaf-pi.sh scripts/tests/leaf-pi.test.sh scripts/lib/pi-cli.sh scripts/tests/pi-version.test.sh
 
       - name: Shell tests
         run: |
@@ -59,6 +59,7 @@ jobs:
           /bin/bash scripts/tests/update.test.sh
           /bin/bash scripts/tests/rexboard.test.sh
           /bin/bash scripts/tests/leaf.test.sh
+          /bin/bash scripts/tests/leaf-pi.test.sh
           /bin/bash scripts/tests/pi-version.test.sh
 
       - name: Python tests

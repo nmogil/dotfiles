@@ -90,8 +90,16 @@ Rex config directory concurrently with `./dot rex config`.
 `init.lua` also trusts Pi's resume reports (OSC 7577). Pi 1.7+ tells Rex how to
 reopen its session (`pi --session <id>`, with `--agent-dir`, and `--session-dir`
 when not the default, for a non-default profile such as `~/.pi/agent-work`). Rex
-runs that command in the pane after a server restart only if a rule trusts it, and
-Rex preview.25 ships no Pi rule. The rules accept a UUID session and profile
+runs that command in the pane after a server restart only if a rule trusts it.
+Rex preview.25 ships no Pi rule; newer Rex (1.0.2-preview.1 here) ships a
+built-in `pi` rule with the same command that also keeps `PI_CODING_AGENT_DIR`.
+`init.lua` still sets the plain `pi` rule, which replaces that built-in on newer
+Rex: its Lua API has no way to read a rule (no `rex.get`; `rex.set` returns
+nothing and reports nothing), and preview.25 ignores a rule written with `env`.
+Once every Rex server here runs a version with the built-in rule, delete the
+plain `pi` rule from `init.lua` and keep `pi_profile` and `pi_profile_sessions`.
+`python3 scripts/tests/rex-config.test.py` loads the config with every staged
+Rex version (`Versions/*`) and reports which ship the built-in rule. The rules accept a UUID session and profile
 directories under `~/.pi` only, and have no `flags` tables (Pi's docs say those
 don't work for Pi yet). Check them with `rex config check` ("resume rules"), and a
 pane's report with `rex block call -s <session> -b <block> program_resume_records`.

@@ -10,7 +10,8 @@
 #      verified commit, then apply the Pi baseline — guarded so live files with
 #      local changes are never replaced — and its packages, and check it
 #   4. apply + check the Mac Rex image-paste config (Mac only)
-#   5. run cheap read-only checks (rex-safe-upgrade install, rexboard, leaf)
+#   5. run cheap read-only checks (rex-safe-upgrade install, rexboard, leaf,
+#      leaf pi)
 #
 # Never stashes, resets, or forces; never passes --force to installers; never
 # restarts Rex or touches running agent sessions (they keep the old Pi until
@@ -72,8 +73,8 @@ Bring this machine up to date:
   --dry-run  Read-only: behind/ahead from the cached remote-tracking refs (no
              fetch), apply previews and read-only checks; never launches Pi
              (versions come from package.json); writes nothing to the repos, and
-             keeps its own output in memory (the Rex config check validates a
-             private temp copy of the repo-managed files, removed on exit)
+             keeps its own output in memory (the Rex config and leaf pi
+             checks use a private temp directory, removed on exit)
   --fetch    With --dry-run: fetch the tracked upstream branch first, which
              updates only its remote-tracking ref (never branches or worktrees)
   -y, --yes  Apply the Pi baseline even over live files with local changes
@@ -144,8 +145,8 @@ indent() {
   done
 }
 
-# Command output is kept in memory (LOG), never in files: a dry run writes
-# nothing, not even transient temp files.
+# Command output is kept in memory (LOG), never in files: update itself writes
+# no temp files. Child checks may use their own temp directory (see --help).
 LOG=""
 capture() { LOG="$("$@" 2>&1 < /dev/null)"; }
 log_lines() { [ -z "$LOG" ] || printf '%s\n' "$LOG"; }
@@ -922,6 +923,15 @@ case "$leaf_rc" in
   0) say_ok "leaf check — $(summary '^leaf')" ;;
   3) say_skip "leaf: not installed (./dot leaf --apply to opt in)" ;;
   *) say_warn "leaf check failed (exit $leaf_rc) — see ./dot leaf and docs/leaf.md"
+     log_lines | indent ;;
+esac
+# Leaf's Pi integration: check only; ./dot leaf pi --apply is opt-in.
+leaf_pi_rc=0
+capture in_home "$DOT" leaf pi --check || leaf_pi_rc=$?
+case "$leaf_pi_rc" in
+  0) say_ok "leaf pi check — $(summary '^leaf pi')" ;;
+  3) say_skip "leaf pi: not installed (./dot leaf pi --apply to opt in)" ;;
+  *) say_warn "leaf pi check failed (exit $leaf_pi_rc) — see ./dot leaf pi and docs/leaf.md"
      log_lines | indent ;;
 esac
 

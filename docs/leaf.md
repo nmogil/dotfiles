@@ -167,12 +167,72 @@ plugin and `bin` lines name this machine's paths. So `./dot rex config`
 The plugin file under `plugins/leaf/` isn't managed by the dotfiles; it is
 left alone like any other unrelated file.
 
+## Pi
+
+Leaf ships a Pi extension with two tools, `leaf_review_plan` and
+`leaf_review_changes`, and five skills (`leaf`, `leaf-plan`, `leaf-review`,
+`leaf-config`, `leaf-sim`) that tell the model when to use them. Both tools run
+`leaf plan|review … --wait`, which blocks until the person sends a review.
+Leaf's own extension (`leaf-margin.ts`, written by `leaf agent setup`)
+registers them in every Pi session, so Pi in print, json or rpc mode, Pi
+subagents and scripted sweeps can hang forever if the model calls one.
+Subagents started from a Rex pane inherit `REX_BLOCK`, so an environment check
+alone doesn't keep them out.
+
+The dotfiles own this instead:
+
+```sh
+./dot leaf pi              # dry-run: what --apply would do
+./dot leaf pi --apply      # install (needs the pinned leaf: ./dot leaf --apply first)
+./dot leaf pi --check      # 0 ok, 3 none of it installed, 1 drift or a problem
+./dot leaf pi --apply --force   # also back up and replace an edited extension or skill
+```
+
+- **Extension:** `templates/leaf/leaf-review-tools.ts` (adapted from Leaf's
+  `integrations/pi/leaf-margin.ts`, MIT, attribution in its header) goes to
+  `${PI_CODING_AGENT_DIR:-~/.pi/agent}/extensions/leaf-review-tools.ts`. It
+  registers the two tools in `session_start`, once per extension instance, only
+  when `ctx.mode` is `tui` and Pi runs inside Rex, tmux or Herdr (`REX_BLOCK`,
+  `TMUX`, or `HERDR_ENV=1`). It skips registering when a tool of the same name
+  is already loaded. Names, labels, descriptions and parameters are
+  upstream's, so Leaf's skills still match. The tools run `~/.local/bin/leaf`,
+  resolved from `HOME` when they run.
+- **Skills:** `~/.agents/skills/<name>/SKILL.md`, exactly what the pinned
+  binary prints for `leaf agent skill <name>`. Without Leaf's version stamp,
+  Leaf treats them as not its own and never rewrites them; a pin bump updates
+  them through `./dot leaf pi --apply`.
+- **Leaf's own extension:** `--apply` removes `extensions/leaf-margin.ts`
+  (after a backup) only when the file starts with the exact six-line opening
+  comment block Leaf v0.20.2 writes, `/**` through its closing ` */`, so the two tool sets never both load. Any other file there (the same
+  words in a string or another comment, a blank line first, CRLF line ends) is
+  refused, even with `--force`.
+- `PI_CODING_AGENT_DIR` must be an absolute path: `./dot update` and doctor run
+  the check from `HOME`, where a relative one would name a different
+  directory. Backups go under fixed names (`pi-extensions/…`,
+  `skills/<name>/SKILL.md`) inside the run's backup directory.
+- Skills that `leaf agent setup` wrote (stamped copies of the same text) are
+  rewritten without `--force`; anything else that differs needs `--force`,
+  which backs it up to `~/.local/state/dotfiles/leaf-backups/`. Writes are
+  a temporary file renamed over the target. Symlinks at any target, and at
+  every directory from the Pi agent dir and `~/.agents` down, are refused.
+- The binary must match `config/leaf/release.pins`. It runs only as
+  `leaf agent skill <name>`, with an empty temporary `HOME` and no other
+  environment, so its start-up refresh can't touch the real Rex config or
+  skill folders. Nothing here runs `leaf agent setup`, which also edits Claude
+  Code, Codex and Cursor hooks. `--check` runs it the same way.
+- A running Pi keeps what it loaded: start a new session or `/reload`.
+- For the work profile, run it with that profile's agent dir:
+  `PI_CODING_AGENT_DIR=~/.pi/agent-<slug> ./dot leaf pi --apply`. `./dot
+  update` and doctor check only the default one.
+
 ## `./dot update` and doctor
 
-`./dot update` runs `./dot leaf --check` and nothing else: a match is ✓,
-not installed is a skip, and anything else is a warning. It never installs
-or replaces Leaf and never runs `leaf rex install`. `./dot doctor` reports
-the same check where Rex or Leaf is present.
+`./dot update` runs `./dot leaf --check` and `./dot leaf pi --check` and
+nothing else: a match is ✓, not installed is a skip, and anything else is a
+warning. It never installs or replaces Leaf, never runs `leaf rex install`,
+and never writes into `~/.pi` or `~/.agents`. `./dot doctor` reports the
+`leaf` check where Rex or Leaf is present, and the `leaf pi` check where the
+Pi agent dir exists.
 
 ## Updating the pin
 
@@ -185,13 +245,23 @@ the same check where Rex or Leaf is present.
 3. Update every value in `config/leaf/release.pins` together, then run
    `./dot leaf --apply --force` on each machine (it backs up the old binary).
    On the Mac, Leaf refreshes its own Rex plugin and block the next time it
-   runs.
+   runs. Diff `integrations/pi/leaf-margin.ts` between the tags and carry any
+   change to the tools into `templates/leaf/leaf-review-tools.ts`.
+4. On each machine with the Pi integration, run `./dot leaf pi --check`. When
+   the new release changes a skill's text, the installed skills (the dotfiles'
+   copies) show as `differs`, and plain `--apply` refuses them. Review the
+   difference (`./dot leaf pi` lists the files; `leaf agent skill <name>`
+   prints the new text), then run `./dot leaf pi --apply --force`, which backs
+   up the old skills and writes the new ones.
 
 ## Verification
 
 ```sh
 bash scripts/tests/leaf.test.sh          # fixture releases over file://; stub uname/id/rex
+bash scripts/tests/leaf-pi.test.sh       # ./dot leaf pi: fixture leaf, temp HOME, links, backups
+node scripts/tests/leaf-pi-extension.test.mjs  # when the tools register; definitions match upstream
 python3 scripts/tests/rex-config.test.py # Leaf block kept, clean, malformed = drift (Mac + Rex)
 ./dot leaf --check
+./dot leaf pi --check
 ./dot rex config --check
 ```

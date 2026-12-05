@@ -153,6 +153,7 @@ private-endpoint patterns you want `./dot pi doctor` to reject in
 | `scripts/rex-status-smoke.py` | Live check that Rex shows Pi as blocked while `ask_user_question` waits (`./dot rex status-smoke`, `docs/pi-rex-status.md`) |
 | `config/rexboard/release.pins`, `scripts/setup-rexboard.sh` | rexboard, an attention board for agent panes across Rex hosts (Mac: Brewfile; Linux: pinned, checksum-verified; `./dot rexboard`, `docs/rexboard.md`) |
 | `config/leaf/release.pins`, `scripts/setup-leaf.sh` | Leaf, a terminal document/diff reader with a Rex palette plugin (Mac + Linux: pinned, checksum-verified; `./dot leaf`, `docs/leaf.md`) |
+| `templates/leaf/leaf-review-tools.ts`, `scripts/setup-leaf-pi.sh` | Leaf's Pi review tools (interactive Pi in Rex/tmux/Herdr only) and skills (`./dot leaf pi`, `docs/leaf.md`) |
 | `config/hunk/config.toml` | Hunk diff-review TUI defaults (copied to `~/.config/hunk/`) |
 | `config/ghostty/config` | Ghostty terminal config (copied to `~/Library/Application Support/com.mitchellh.ghostty/`) |
 | `server/` | VPS memory guardrails (systemd drop-ins, zram, sysctl) + Herdr helper scripts |
@@ -436,8 +437,9 @@ a terminal pane and adds **Leaf: …** actions to Rex's command palette. Every
 machine installs a pinned, checksum-verified release with `./dot leaf
 --apply`: on the Mac that also runs `leaf rex install` once, and on Linux it
 links `/usr/local/bin/leaf` (as root) so remote panes never fall back to a
-`cargo` build. `./dot rex config` keeps Leaf's block in `init.lua`. See
-[`docs/leaf.md`](docs/leaf.md).
+`cargo` build. `./dot rex config` keeps Leaf's block in `init.lua`. `./dot leaf
+pi --apply` adds Leaf's Pi review tools (only in interactive Pi sessions in Rex,
+tmux or Herdr) and skills. See [`docs/leaf.md`](docs/leaf.md).
 
 ## Manual Steps After Setup
 
@@ -525,14 +527,19 @@ links `/usr/local/bin/leaf` (as root) so remote panes never fall back to a
    reload` yourself). Leaf's managed block at the end of `init.lua` is
    machine-local and never counts as a difference. Linux reports "skipped
    (Mac only)". `./dot rex install --check` runs wherever rex-safe-upgrade is
-   installed. `./dot rexboard --check` and `./dot leaf --check` run
-   everywhere and are read-only: not installed is a skip, anything else wrong
-   a warning; update never installs or replaces rexboard or Leaf.
+   installed. `./dot rexboard --check`, `./dot leaf --check` and `./dot leaf
+   pi --check` run everywhere and are read-only: not installed is a skip,
+   anything else wrong a warning; update never installs or replaces rexboard
+   or Leaf, and the Leaf checks never write into `~/.pi` or `~/.agents` (only
+   `./dot leaf pi --apply` does).
 
 When a repo is skipped or not verified, or its fetch fails, the applies that
 depend on it are skipped with a `!` line; read-only checks still run.
-`--dry-run` never fetches, never updates Pi, and writes nothing — not to either repo and not even
-temp files (command output is kept in memory); `--fetch` updates only the
+`--dry-run` never fetches, never updates Pi, and writes nothing to either repo;
+update keeps its own command output in memory. Two of its read-only checks use
+a private temporary directory that they remove on exit: `./dot rex config
+--check` validates a temp copy of the repo-managed Rex files, and `./dot leaf
+pi --check` runs `leaf agent skill` with an empty temp `HOME`. `--fetch` updates only the
 tracked upstream branches' remote-tracking refs (and `FETCH_HEAD`).
 
 Output is ✓ / ! / ✗ per step under a header per section, with command output

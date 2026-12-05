@@ -30,6 +30,13 @@ idioms; the install commands and snippets they wrap belong to their upstreams.
   revision with its `LICENSE` alongside; see `UPSTREAM.md` there for the
   revision and checksums. The repository's MIT license does not relicense it;
   its own notice governs those files.
+- `templates/leaf/leaf-review-tools.ts` is adapted from
+  `integrations/pi/leaf-margin.ts` in
+  [DeepanshuMishraa/leaf](https://github.com/DeepanshuMishraa/leaf),
+  MIT-licensed, copyright 2026 Deepanshu Mishra; its header carries that license
+  in full.
+  The skills `./dot leaf pi` installs are generated on each machine by the
+  pinned Leaf binary and are not stored here.
 
 ## Material intentionally NOT in this repo
 
