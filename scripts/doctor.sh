@@ -139,9 +139,9 @@ if [ -d "${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}" ]; then
   leaf_pi_rc=0
   leaf_pi_msg="$("$ROOT/scripts/setup-leaf-pi.sh" --check 2>&1)" || leaf_pi_rc=$?
   case "$leaf_pi_rc" in
-    0) PASS "leaf pi: $(printf '%s' "$leaf_pi_msg" | tail -n 1)" ;;
+    0) PASS "$(printf '%s' "$leaf_pi_msg" | tail -n 1)" ;;
     3) WARN "leaf pi not installed (optional: ./dot leaf pi --apply)" ;;
-    *) WARN "leaf pi: $(printf '%s' "$leaf_pi_msg" | tail -n 1)" ;;
+    *) WARN "$(printf '%s' "$leaf_pi_msg" | tail -n 1)" ;;
   esac
 fi
 
