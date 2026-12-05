@@ -527,14 +527,18 @@ tmux or Herdr) and skills. See [`docs/leaf.md`](docs/leaf.md).
    reload` yourself). Leaf's managed block at the end of `init.lua` is
    machine-local and never counts as a difference. Linux reports "skipped
    (Mac only)". `./dot rex install --check` runs wherever rex-safe-upgrade is
-   installed. `./dot rexboard --check` and `./dot leaf --check` run
-   everywhere and are read-only: not installed is a skip, anything else wrong
-   a warning; update never installs or replaces rexboard or Leaf.
+   installed. `./dot rexboard --check`, `./dot leaf --check` and `./dot leaf
+   pi --check` run everywhere and are read-only: not installed is a skip,
+   anything else wrong a warning; update never installs or replaces rexboard
+   or Leaf, or writes into `~/.pi` or `~/.agents`.
 
 When a repo is skipped or not verified, or its fetch fails, the applies that
 depend on it are skipped with a `!` line; read-only checks still run.
-`--dry-run` never fetches, never updates Pi, and writes nothing — not to either repo and not even
-temp files (command output is kept in memory); `--fetch` updates only the
+`--dry-run` never fetches, never updates Pi, and writes nothing to either repo;
+update keeps its own command output in memory. Two of its read-only checks use
+a private temporary directory that they remove on exit: `./dot rex config
+--check` validates a temp copy of the repo-managed Rex files, and `./dot leaf
+pi --check` runs `leaf agent skill` with an empty temp `HOME`. `--fetch` updates only the
 tracked upstream branches' remote-tracking refs (and `FETCH_HEAD`).
 
 Output is ✓ / ! / ✗ per step under a header per section, with command output

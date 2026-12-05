@@ -112,7 +112,7 @@ python3 scripts/tests/rex-status-smoke.test.py   # Rex status live check (fake r
 ./dot doctor                              # read-only health check
 ./dot pi doctor                           # Pi scaffold checks (read-only)
 ./dot packages check                      # installed vs declared packages
-./dot update --dry-run                    # read-only: no fetch, previews; writes nothing (not even temp files)
+./dot update --dry-run                    # read-only: no fetch, previews; no repo writes (some checks use a private temp dir)
 ```
 
 CI (`.github/workflows/ci.yml`) runs `bash -n` on every tracked shell script and
