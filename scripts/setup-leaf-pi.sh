@@ -7,8 +7,12 @@
 #   ~/.agents/skills/<name>/SKILL.md  Leaf's five skills, exactly as the pinned
 #       ~/.local/bin/leaf prints them with `leaf agent skill <name>`.
 #   ~/.pi/agent/extensions/leaf-margin.ts  Leaf's own extension (registers the
-#       tools everywhere); removed, after a backup, only when it carries the
-#       header `leaf agent setup` writes. Any other file there is refused.
+#       tools everywhere); removed, after a backup, only when it starts with the
+#       exact opening comment block `leaf agent setup` writes (Leaf v0.20.2). Any
+#       other file there is refused.
+#
+# PI_CODING_AGENT_DIR must be absolute: ./dot update and doctor run this from
+# HOME, where a relative path would name another directory.
 #
 # The binary must match config/leaf/release.pins (./dot leaf --apply). It runs
 # only as `leaf agent skill <name>`, with an empty temporary HOME and no other
@@ -34,7 +38,12 @@ AGENTS_DIR="$HOME/.agents"
 SKILLS_DIR="$AGENTS_DIR/skills"
 SKILLS="leaf leaf-plan leaf-review leaf-config leaf-sim"
 LEAF="$HOME/.local/bin/leaf"
-UPSTREAM_HEADER='Installed by `leaf agent setup`'
+# The first lines of Leaf's integrations/pi/leaf-margin.ts (v0.20.2).
+UPSTREAM_HEADER='/**
+ * leaf-margin: hand plans and changes to the person for review in leaf.
+ *
+ * Installed by `leaf agent setup`. Delete this file to remove it.
+ * Run `leaf agent setup` again to refresh it; edit a copy rather than this file.'
 
 usage() {
   cat <<'EOF'
@@ -110,6 +119,15 @@ leaf_stamped() {
   perl -0777 -pe 's/^metadata:\n  leaf-skill: "[0-9a-f]{16}"\n//m' "$1" | cmp -s - "$2"
 }
 
+case "$AGENT_DIR" in
+  /*) ;;
+  *) die "PI_CODING_AGENT_DIR must be an absolute path (got '$AGENT_DIR'); nothing done" ;;
+esac
+case "$HOME" in
+  /*) ;;
+  *) die "HOME must be an absolute path (got '$HOME'); nothing done" ;;
+esac
+
 case "$(uname -s):$(uname -m)" in
   Darwin:arm64) PLATFORM=DARWIN_ARM64 ;;
   Linux:x86_64) PLATFORM=LINUX_X86_64 ;;
@@ -149,33 +167,36 @@ problems=0
 writes=()
 sources=()
 notes=()
-plan() {  # plan <target> <source> <state> <label>
-  local target="$1" source="$2" state="$3" label="$4"
+saved_as=()
+# plan <target> <source> <state> <label> <backup name>: the backup name is a fixed
+# path inside the run's backup directory, never derived from the target.
+plan() {
+  local target="$1" source="$2" state="$3" label="$4" name="$5"
   case "$state" in
     current) say "$label: current ($target)" ;;
-    missing) say "$label: not installed ($target)"; writes+=("$target"); sources+=("$source"); notes+=(install) ;;
+    missing) say "$label: not installed ($target)"; writes+=("$target"); sources+=("$source"); notes+=(install); saved_as+=("$name") ;;
     stamped) say "$label: Leaf's own stamped copy ($target); --apply rewrites it as dotfiles' copy"
-             writes+=("$target"); sources+=("$source"); notes+=(update) ;;
+             writes+=("$target"); sources+=("$source"); notes+=(update); saved_as+=("$name") ;;
     differs)
       if [ "$FORCE" = 1 ]; then
         say "$label: differs ($target); --apply --force backs it up and replaces it"
-        writes+=("$target"); sources+=("$source"); notes+=(replace)
+        writes+=("$target"); sources+=("$source"); notes+=(replace); saved_as+=("$name")
       else
         say "$label: differs ($target); review it, then --apply --force backs it up and replaces it"
         problems=1
       fi ;;
   esac
 }
-plan "$EXT" "$TEMPLATE" "$(file_state "$EXT" "$TEMPLATE")" "Pi extension"
+plan "$EXT" "$TEMPLATE" "$(file_state "$EXT" "$TEMPLATE")" "Pi extension" pi-extensions/leaf-review-tools.ts
 for name in $SKILLS; do
   target="$SKILLS_DIR/$name/SKILL.md" generated="$WORK/skills/$name.md"
   state="$(file_state "$target" "$generated")"
   if [ "$state" = differs ] && leaf_stamped "$target" "$generated"; then state=stamped; fi
-  plan "$target" "$generated" "$state" "skill $name"
+  plan "$target" "$generated" "$state" "skill $name" "skills/$name/SKILL.md"
 done
 remove_upstream=0
 if [ -e "$UPSTREAM" ]; then
-  if head -n 10 "$UPSTREAM" | grep -Fq -- "$UPSTREAM_HEADER"; then
+  if [ "$(head -n 5 "$UPSTREAM")" = "$UPSTREAM_HEADER" ]; then
     say "Leaf's leaf-margin.ts: installed ($UPSTREAM); it registers the review tools in every session, so --apply removes it (backed up)"
     remove_upstream=1
   else
@@ -200,13 +221,12 @@ fi
 [ "$problems" = 0 ] || die "nothing installed; see the lines above"
 
 backup=""
-backup_file() {  # backup_file <path>: copy it under this run's backup directory
+backup_file() {  # backup_file <path> <fixed name>: copy it into this run's backup directory
   if [ -z "$backup" ]; then
     backup="$HOME/.local/state/dotfiles/leaf-backups/pi-$(date +%Y%m%d-%H%M%S)-$$"
     mkdir -p "$backup" && chmod 700 "$backup" || die "couldn't create $backup; stopped"
   fi
-  local rel="${1#"$HOME"/}"
-  mkdir -p "$backup/$(dirname "$rel")" && cp -p "$1" "$backup/$rel" || die "couldn't back up $1; stopped"
+  mkdir -p "$backup/$(dirname "$2")" && cp -p "$1" "$backup/$2" || die "couldn't back up $1; stopped"
 }
 i=0
 while [ "$i" -lt "${#writes[@]}" ]; do
@@ -214,7 +234,7 @@ while [ "$i" -lt "${#writes[@]}" ]; do
   mkdir -p "$(dirname "$target")" || die "couldn't create $(dirname "$target")"
   no_links "$(dirname "$target")"
   [ ! -L "$target" ] || die "$target became a symlink; stopped"
-  if [ -e "$target" ]; then backup_file "$target"; fi
+  if [ -e "$target" ]; then backup_file "$target" "${saved_as[$i]}"; fi
   # Write beside the target, then rename over it: never write through a link
   # or into another hard link of the old file.
   PARTIAL="$(mktemp "$(dirname "$target")/.leaf-pi.XXXXXX")" || die "couldn't write in $(dirname "$target")"
@@ -230,7 +250,7 @@ while [ "$i" -lt "${#writes[@]}" ]; do
 done
 if [ "$remove_upstream" = 1 ]; then
   [ ! -L "$UPSTREAM" ] && [ -f "$UPSTREAM" ] || die "$UPSTREAM changed; stopped"
-  backup_file "$UPSTREAM"
+  backup_file "$UPSTREAM" pi-extensions/leaf-margin.ts
   rm -f -- "$UPSTREAM" || die "couldn't remove $UPSTREAM"
   say "removed $UPSTREAM (Leaf's generated extension; backed up)"
 fi

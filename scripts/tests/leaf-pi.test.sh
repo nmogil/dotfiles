@@ -48,13 +48,16 @@ UP="$H/.pi/agent/extensions/leaf-margin.ts"
 skill() { printf '%s/.agents/skills/%s/SKILL.md' "$H" "$1"; }
 expected_skill() { printf -- '---\nname: %s\ndescription: fixture skill %s\n---\n\n# %s\n' "$1" "$1" "$1"; }
 stamped_skill() { printf -- '---\nname: %s\ndescription: fixture skill %s\nmetadata:\n  leaf-skill: "0123456789abcdef"\n---\n\n# %s\n' "$1" "$1" "$1"; }
-UPSTREAM_TEXT='/**
+# The opening comment block Leaf v0.20.2 writes, then a stand-in body.
+UPSTREAM_HEAD='/**
  * leaf-margin: hand plans and changes to the person for review in leaf.
  *
  * Installed by `leaf agent setup`. Delete this file to remove it.
- */
+ * Run `leaf agent setup` again to refresh it; edit a copy rather than this file.
+ */'
+UPSTREAM_TEXT="$UPSTREAM_HEAD
 export default function (pi) {}
-'
+"
 
 fresh() {  # fresh [with-leaf]
   chmod -R u+w "$H" 2>/dev/null; rm -rf "$H" "$CALLS" "$TMP/outside"*
@@ -123,8 +126,8 @@ run --check
 run --apply
 backup="$(find "$H/.local/state/dotfiles/leaf-backups" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | head -1)"
 if [ "$RC" = 0 ] && [ ! -e "$UP" ] && cmp -s "$EXT" "$TEMPLATE" && all_skills_installed && [ -n "$backup" ] \
-  && [ "$(cat "$backup/.pi/agent/extensions/leaf-margin.ts")" = "$(printf '%s' "$UPSTREAM_TEXT")" ] \
-  && [ "$(cat "$backup/.agents/skills/leaf/SKILL.md")" = "$(stamped_skill leaf)" ]; then
+  && [ "$(cat "$backup/pi-extensions/leaf-margin.ts")" = "$(printf '%s' "$UPSTREAM_TEXT")" ] \
+  && [ "$(cat "$backup/skills/leaf/SKILL.md")" = "$(stamped_skill leaf)" ]; then
   ok "--apply (no --force) removes Leaf's generated leaf-margin.ts and rewrites its stamped skills, with backups"
 else bad "--apply (no --force) removes Leaf's generated leaf-margin.ts and rewrites its stamped skills, with backups"; fi
 run --check
@@ -158,6 +161,62 @@ run --apply
   || bad "an edited skill is left alone without --force"
 run --apply --force
 [ "$RC" = 0 ] && all_skills_installed && ok "--apply --force replaces an edited skill" || bad "--apply --force replaces an edited skill"
+
+# --- only Leaf's exact opening comment block marks its own leaf-margin.ts ---------------
+not_leafs() {  # not_leafs <name> <content>: --apply --force refuses it and leaves it as it was
+  fresh with-leaf; printf '%s' "$2" > "$UP"; before="$(tree)"
+  run --apply --force
+  [ "$RC" = 1 ] && [ "$(cat "$UP")" = "$(printf '%s' "$2")" ] && [ "$(tree)" = "$before" ] && has "not the file leaf agent setup writes" \
+    && ok "refuses to remove a leaf-margin.ts with $1" || bad "refuses to remove a leaf-margin.ts with $1"
+}
+not_leafs "the phrase inside a string" 'const note = "Installed by `leaf agent setup`. Delete this file to remove it.";
+export default function (pi) {}
+'
+not_leafs "the phrase in an unrelated comment" '// my tools
+// Installed by `leaf agent setup`. Delete this file to remove it.
+export default function (pi) {}
+'
+not_leafs "Leaf's block after a blank line" "
+$UPSTREAM_TEXT"
+not_leafs "Leaf's block missing its last line" '/**
+ * leaf-margin: hand plans and changes to the person for review in leaf.
+ *
+ * Installed by `leaf agent setup`. Delete this file to remove it.
+ */
+'
+not_leafs "Leaf's block with CRLF line ends" "$(printf '%s' "$UPSTREAM_TEXT" | sed 's/$/\r/')"
+
+# --- profile paths ------------------------------------------------------------------------
+fresh with-leaf; mkdir -p "$H/rel/extensions"; before="$(tree)"
+TEST_AGENT_DIR="rel" run --apply
+[ "$RC" = 1 ] && has "PI_CODING_AGENT_DIR must be an absolute path" && [ "$(tree)" = "$before" ] && [ ! -e "$CALLS" ] \
+  && ok "a relative PI_CODING_AGENT_DIR is refused before anything runs or is written" \
+  || bad "a relative PI_CODING_AGENT_DIR is refused before anything runs or is written"
+TEST_AGENT_DIR="rel" run --check
+[ "$RC" = 1 ] && has "PI_CODING_AGENT_DIR must be an absolute path" && ok "... by --check too (update and doctor run it from HOME)" \
+  || bad "... by --check too (update and doctor run it from HOME)"
+fresh with-leaf; OTHER="$TMP/outside-agent"; mkdir -p "$OTHER/extensions"; printf '// mine\n' > "$OTHER/extensions/leaf-review-tools.ts"
+printf '%s' "$UPSTREAM_TEXT" > "$OTHER/extensions/leaf-margin.ts"
+TEST_AGENT_DIR="$OTHER" run --apply --force
+backup="$(find "$H/.local/state/dotfiles/leaf-backups" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | head -1)"
+if [ "$RC" = 0 ] && [ -n "$backup" ] && [ "$(cat "$backup/pi-extensions/leaf-review-tools.ts")" = '// mine' ] \
+  && [ "$(cat "$backup/pi-extensions/leaf-margin.ts")" = "$(printf '%s' "$UPSTREAM_TEXT")" ] \
+  && [ "$(cd "$backup" && find . -type f | LC_ALL=C sort)" = "./pi-extensions/leaf-margin.ts
+./pi-extensions/leaf-review-tools.ts" ]; then
+  ok "backups use fixed names inside the run's backup directory, even for an agent dir outside HOME"
+else bad "backups use fixed names inside the run's backup directory, even for an agent dir outside HOME"; (cd "$backup" 2>/dev/null && find . -type f); fi
+rm -rf "$OTHER"
+fresh with-leaf; for name in $SKILLS; do mkdir -p "$(dirname "$(skill "$name")")"; stamped_skill "$name" > "$(skill "$name")"; done
+run --apply
+backup="$(find "$H/.local/state/dotfiles/leaf-backups" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | head -1)"
+[ "$RC" = 0 ] && [ "$(cat "$backup/skills/leaf-sim/SKILL.md")" = "$(stamped_skill leaf-sim)" ] \
+  && ok "skill backups go to skills/<name>/SKILL.md in the backup directory" \
+  || bad "skill backups go to skills/<name>/SKILL.md in the backup directory"
+
+# --- docs say what the tools do ------------------------------------------------------------
+sed -n '/^## Updating the pin/,/^## /p' "$ROOT/docs/leaf.md" | grep -Fq './dot leaf pi --apply --force' \
+  && ok "docs/leaf.md: after a pin bump, review the skill drift, then ./dot leaf pi --apply --force" \
+  || bad "docs/leaf.md: after a pin bump, review the skill drift, then ./dot leaf pi --apply --force"
 
 # --- links and odd files are refused -----------------------------------------------------
 refused() {  # refused <name> <setup-fn>: --apply --force fails and the outside file is untouched

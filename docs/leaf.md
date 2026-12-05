@@ -202,9 +202,15 @@ The dotfiles own this instead:
   Leaf treats them as not its own and never rewrites them; a pin bump updates
   them through `./dot leaf pi --apply`.
 - **Leaf's own extension:** `--apply` removes `extensions/leaf-margin.ts`
-  (after a backup) only when its header carries the line Leaf writes
-  ("Installed by `leaf agent setup`"), so the two tool sets never both load. Any other file there is
+  (after a backup) only when the file starts with the exact opening comment
+  block Leaf v0.20.2 writes, `/**` through "edit a copy rather than this
+  file.", so the two tool sets never both load. Any other file there (the same
+  words in a string or another comment, a blank line first, CRLF line ends) is
   refused, even with `--force`.
+- `PI_CODING_AGENT_DIR` must be an absolute path: `./dot update` and doctor run
+  the check from `HOME`, where a relative one would name a different
+  directory. Backups go under fixed names (`pi-extensions/…`,
+  `skills/<name>/SKILL.md`) inside the run's backup directory.
 - Skills that `leaf agent setup` wrote (stamped copies of the same text) are
   rewritten without `--force`; anything else that differs needs `--force`,
   which backs it up to `~/.local/state/dotfiles/leaf-backups/`. Writes are
@@ -240,9 +246,14 @@ Pi agent dir exists.
 3. Update every value in `config/leaf/release.pins` together, then run
    `./dot leaf --apply --force` on each machine (it backs up the old binary).
    On the Mac, Leaf refreshes its own Rex plugin and block the next time it
-   runs. Then run `./dot leaf pi --apply` for the new skills, and diff
-   `integrations/pi/leaf-margin.ts` between the tags: carry any change to the
-   tools into `templates/leaf/leaf-review-tools.ts`.
+   runs. Diff `integrations/pi/leaf-margin.ts` between the tags and carry any
+   change to the tools into `templates/leaf/leaf-review-tools.ts`.
+4. On each machine with the Pi integration, run `./dot leaf pi --check`. When
+   the new release changes a skill's text, the installed skills (the dotfiles'
+   copies) show as `differs`, and plain `--apply` refuses them. Review the
+   difference (`./dot leaf pi` lists the files; `leaf agent skill <name>`
+   prints the new text), then run `./dot leaf pi --apply --force`, which backs
+   up the old skills and writes the new ones.
 
 ## Verification
 
