@@ -4,12 +4,15 @@ require("rex-image-paste").setup()
 rex.bind("cmd+shift+v", "image_paste")
 
 -- Program resume (OSC 7577): Pi 1.7+ reports how to reopen its session, and Rex
--- runs that command after a server restart only if a rule trusts it. Rex
--- (preview.25) ships no Pi rule yet. Pi reports `pi --session <id>`, plus
--- `--agent-dir <dir>` (and `--session-dir <dir>` when it isn't the default) for
--- a non-default profile such as ~/.pi/agent-work. No `flags` tables: Pi's docs say
--- they don't work for Pi yet. Rex never runs program resume as root.
--- See docs/rex-image-paste.md ("Program resume").
+-- runs that command after a server restart only if a rule trusts it. Pi reports
+-- `pi --session <id>`, plus `--agent-dir <dir>` (and `--session-dir <dir>` when it
+-- isn't the default) for a non-default profile such as ~/.pi/agent-work. No `flags`
+-- tables: Pi's docs say they don't work for Pi yet. Rex never runs program resume
+-- as root. See docs/rex-image-paste.md ("Program resume").
+-- Rex preview.25 has no built-in `pi` rule. Newer Rex ships one (the same command,
+-- also keeping PI_CODING_AGENT_DIR), which the plain rule below replaces: the Lua
+-- API can't read a rule to set it only when missing (no rex.get, and rex.set
+-- reports nothing), and preview.25 ignores a rule written with `env`.
 if rex.match then
   rex.set("resume.trust.pi", { command = { "pi", "--session", rex.match.uuid } })
   rex.set("resume.trust.pi_profile", {

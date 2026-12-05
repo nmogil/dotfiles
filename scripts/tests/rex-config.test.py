@@ -163,6 +163,42 @@ class RexConfigTest(unittest.TestCase):
             self.assertEqual(ours[name]['rule']['command'], command)
             self.assertFalse(ours[name]['rule'].get('flags'), f'{name} must not have a flags table')
 
+    def test_pi_resume_rules_load_on_every_installed_rex(self):
+        # Every Rex the Mac has staged (Versions/*): the config loads without
+        # diagnostics, and our three Pi rules are in force whether or not that Rex
+        # ships a built-in `pi` rule. Temp HOME and no autostart: the running
+        # server is never contacted.
+        import glob, json
+        found = sorted(glob.glob(str(Path.home()/'Library/Application Support/com.superlogical.rex/RexServer'
+                                     '/Versions/*/Rex Server.app/Contents/MacOS/rex')))
+        if not found:
+            self.skipTest('no staged Rex versions')
+        T = Path(self.tmp.name)/'versions'
+        shutil.copytree(ROOT/'config/rex', T)
+        empty = T/'empty.lua'
+        empty.write_text('-- no rules\n')
+        uuid, under = {'match': 'uuid'}, {'dir': '~/.pi', 'match': 'under'}
+        expected = {
+            'pi': ['pi', '--session', uuid],
+            'pi_profile': ['pi', '--agent-dir', under, '--session', uuid],
+            'pi_profile_sessions': ['pi', '--agent-dir', under, '--session-dir', under, '--session', uuid],
+        }
+        env = dict(self.env, HOME=str(self.home))
+        env.pop('REX_CONFIG', None)
+        for rex in found:
+            with self.subTest(rex=rex):
+                def check(path):
+                    r = subprocess.run([rex, '--autostart=false', 'config', 'check', '--json', str(path)],
+                                       capture_output=True, text=True, env=env)
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                    return json.loads(r.stdout)
+                report = check(T/'init.lua')
+                self.assertEqual(report.get('diagnostics') or [], [])
+                ours = {x['name']: x['rule']['command'] for x in report['resume_rules'] if not x.get('built_in')}
+                self.assertEqual(ours, expected)
+                built_in = {x['name'] for x in check(empty)['resume_rules'] if x.get('built_in')}
+                print(f"\n  {rex.split('/Versions/')[1].split('/')[0]}: built-in pi rule: {'pi' in built_in}", end='')
+
     def test_init_without_overlay_still_validates(self):
         self.run_setup('--apply')
         self.assertFalse((self.config/'dotfiles_private.lua').exists())
