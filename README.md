@@ -153,6 +153,7 @@ private-endpoint patterns you want `./dot pi doctor` to reject in
 | `scripts/rex-status-smoke.py` | Live check that Rex shows Pi as blocked while `ask_user_question` waits (`./dot rex status-smoke`, `docs/pi-rex-status.md`) |
 | `config/rexboard/release.pins`, `scripts/setup-rexboard.sh` | rexboard, an attention board for agent panes across Rex hosts (Mac: Brewfile; Linux: pinned, checksum-verified; `./dot rexboard`, `docs/rexboard.md`) |
 | `config/leaf/release.pins`, `scripts/setup-leaf.sh` | Leaf, a terminal document/diff reader with a Rex palette plugin (Mac + Linux: pinned, checksum-verified; `./dot leaf`, `docs/leaf.md`) |
+| `templates/leaf/leaf-review-tools.ts`, `scripts/setup-leaf-pi.sh` | Leaf's Pi review tools (interactive Pi in Rex/tmux/Herdr only) and skills (`./dot leaf pi`, `docs/leaf.md`) |
 | `config/hunk/config.toml` | Hunk diff-review TUI defaults (copied to `~/.config/hunk/`) |
 | `config/ghostty/config` | Ghostty terminal config (copied to `~/Library/Application Support/com.mitchellh.ghostty/`) |
 | `server/` | VPS memory guardrails (systemd drop-ins, zram, sysctl) + Herdr helper scripts |
@@ -436,8 +437,9 @@ a terminal pane and adds **Leaf: …** actions to Rex's command palette. Every
 machine installs a pinned, checksum-verified release with `./dot leaf
 --apply`: on the Mac that also runs `leaf rex install` once, and on Linux it
 links `/usr/local/bin/leaf` (as root) so remote panes never fall back to a
-`cargo` build. `./dot rex config` keeps Leaf's block in `init.lua`. See
-[`docs/leaf.md`](docs/leaf.md).
+`cargo` build. `./dot rex config` keeps Leaf's block in `init.lua`. `./dot leaf
+pi --apply` adds Leaf's Pi review tools (only in interactive Pi sessions in Rex,
+tmux or Herdr) and skills. See [`docs/leaf.md`](docs/leaf.md).
 
 ## Manual Steps After Setup
 

@@ -205,6 +205,12 @@ case "$*" in
       differs) echo "rexboard at /x/rexboard differs from the pinned 0.36.0 build (rexboard 0.37.0)" >&2; exit 1 ;;
       *) echo "rexboard 0.37.0 installed with Homebrew (vanducng/tap/rexboard); Homebrew manages its version." ;;
     esac ;;
+  "leaf pi --check")
+    case "${STUB_LEAF_PI:-match}" in
+      missing) echo "Leaf's Pi integration is not installed (./dot leaf pi --apply)"; exit 3 ;;
+      drift) echo "Pi extension: not installed (/x/leaf-review-tools.ts)"; echo "leaf pi: drift (./dot leaf pi to review, then ./dot leaf pi --apply)" >&2; exit 1 ;;
+      *) echo "Pi extension: current (/x/leaf-review-tools.ts)"; echo "leaf pi: extension and skills match leaf 0.20.2 and templates/leaf." ;;
+    esac ;;
   "leaf --check")
     case "${STUB_LEAF:-match}" in
       missing) echo "leaf is not installed at /x/leaf (./dot leaf --apply)"; exit 3 ;;
@@ -339,7 +345,8 @@ rex config --apply
 rex config --check
 rex install --check
 rexboard --check
-leaf --check"
+leaf --check
+leaf pi --check"
 if [ "$RC" = 0 ] && [ "$(head_of "$TMP/public")" = "$(upstream_of "$TMP/public")" ] \
   && [ "$(head_of "$TMP/private")" = "$(upstream_of "$TMP/private")" ] \
   && has "fast-forwarded 1 commit" && has "fast-forwarded 2 commits" \
@@ -363,7 +370,7 @@ fi
   && ok "every Pi command gets the one resolved, absolute baseline path" \
   || { bad "every Pi command gets the one resolved, absolute baseline path"; sed 's/^/       /' "$TMP/calls.bundle"; }
 has "✓" && has "Repos" && has "Pi config" && has "Rex" \
-  && grep -Eq '^Summary: 11 ok, 0 warnings, 0 failed, 0 skipped' "$OUT" \
+  && grep -Eq '^Summary: 12 ok, 0 warnings, 0 failed, 0 skipped' "$OUT" \
   && ok "one line per step with section headers and a summary line" \
   || bad "one line per step with section headers and a summary line"
 has "3 managed files; 1 differ" && has "    drift  .pi/agent/example.ts" && ! has "Pi CLI: 1.6.0 (minimum" \
@@ -611,7 +618,7 @@ run_update
 if [ "$RC" = 0 ] && has "NEW-UPDATER-RAN --internal-apply-phase" \
   && [ "$(grep -c 'fast-forwarded' "$OUT")" = 2 ] && [ "$(grep -c ' fetch' "$TMP/gitlog")" = 2 ] \
   && [ "$(count_calls "pi config apply --apply")" = 1 ] && called "rex config --apply" \
-  && [ "$(grep -c '^Pi config' "$OUT")" = 1 ] && grep -Eq '^Summary: 11 ok, 0 warnings' "$OUT" \
+  && [ "$(grep -c '^Pi config' "$OUT")" = 1 ] && grep -Eq '^Summary: 12 ok, 0 warnings' "$OUT" \
   && [ "$(grep -c '^pi-cli update' "$TMP/calls")" = 1 ]; then
   ok "an upstream change to the updater re-execs the new updater for the apply phase only"
 else bad "an upstream change to the updater re-execs the new updater for the apply phase only"; show_calls; fi
@@ -649,7 +656,7 @@ fresh
 STUB_PI_UPDATE_FAIL=1 run_update
 if [ "$RC" = 0 ] && has "! Pi CLI update failed (exit 1)" && has "    Error: Could not determine latest pi version" \
   && called "pi config apply --apply" && called "pi config packages --apply" \
-  && grep -Eq '^Summary: 10 ok, 1 warning, 0 failed' "$OUT"; then
+  && grep -Eq '^Summary: 11 ok, 1 warning, 0 failed' "$OUT"; then
   ok "Pi CLI: a failed update is a warning and the run continues (the apply version gate decides)"
 else bad "Pi CLI: a failed update is a warning and the run continues (the apply version gate decides)"; show_calls; fi
 
@@ -1295,6 +1302,25 @@ if [ "$RC" = 0 ] && has "! leaf check failed (exit 1)" && has "not on the defaul
   && ! grep -q '^leaf --apply' "$TMP/calls" && grep -Eq '^Summary: .*1 warning, 0 failed' "$OUT"; then
   ok "leaf: not resolving on the Linux default PATH is a warning and changes nothing"
 else bad "leaf: not resolving on the Linux default PATH is a warning and changes nothing"; fi
+
+# --- 9d: Leaf's Pi integration is checked read-only, never applied -----------------
+fresh
+run_update
+if [ "$RC" = 0 ] && has "✓ leaf pi check — leaf pi: extension and skills match" \
+  && [ "$(count_calls "leaf pi --check")" = 1 ] && ! grep -q '^leaf pi --apply' "$TMP/calls"; then
+  ok "leaf pi: an installed integration passes a read-only check (never --apply)"
+else bad "leaf pi: an installed integration passes a read-only check (never --apply)"; show_calls; fi
+fresh
+STUB_LEAF_PI=missing run_update
+if [ "$RC" = 0 ] && has "- leaf pi: not installed (./dot leaf pi --apply to opt in)" && ! has "! leaf pi"; then
+  ok "leaf pi: not installed is a skip, not a warning"
+else bad "leaf pi: not installed is a skip, not a warning"; fi
+fresh
+STUB_LEAF_PI=drift run_update --dry-run
+if [ "$RC" = 0 ] && has "! leaf pi check failed (exit 1)" && has "leaf pi: drift" \
+  && ! grep -q '^leaf pi --apply' "$TMP/calls" && grep -Eq '^Summary: .*1 warning, 0 failed' "$OUT"; then
+  ok "leaf pi: drift is a warning, in --dry-run too, and nothing is applied"
+else bad "leaf pi: drift is a warning, in --dry-run too, and nothing is applied"; fi
 
 # --- 10: failures ------------------------------------------------------------------
 fresh

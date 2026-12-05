@@ -10,7 +10,8 @@
 #      verified commit, then apply the Pi baseline — guarded so live files with
 #      local changes are never replaced — and its packages, and check it
 #   4. apply + check the Mac Rex image-paste config (Mac only)
-#   5. run cheap read-only checks (rex-safe-upgrade install, rexboard, leaf)
+#   5. run cheap read-only checks (rex-safe-upgrade install, rexboard, leaf,
+#      leaf pi)
 #
 # Never stashes, resets, or forces; never passes --force to installers; never
 # restarts Rex or touches running agent sessions (they keep the old Pi until
@@ -922,6 +923,15 @@ case "$leaf_rc" in
   0) say_ok "leaf check — $(summary '^leaf')" ;;
   3) say_skip "leaf: not installed (./dot leaf --apply to opt in)" ;;
   *) say_warn "leaf check failed (exit $leaf_rc) — see ./dot leaf and docs/leaf.md"
+     log_lines | indent ;;
+esac
+# Leaf's Pi integration: check only; ./dot leaf pi --apply is opt-in.
+leaf_pi_rc=0
+capture in_home "$DOT" leaf pi --check || leaf_pi_rc=$?
+case "$leaf_pi_rc" in
+  0) say_ok "leaf pi check — $(summary '^leaf pi')" ;;
+  3) say_skip "leaf pi: not installed (./dot leaf pi --apply to opt in)" ;;
+  *) say_warn "leaf pi check failed (exit $leaf_pi_rc) — see ./dot leaf pi and docs/leaf.md"
      log_lines | indent ;;
 esac
 

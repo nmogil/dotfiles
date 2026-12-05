@@ -46,7 +46,7 @@ for f in "${required[@]}"; do
 done
 
 # --- scripts executable ---
-for s in dot setup.sh setup-linux.sh clone-repos.sh harden-vps.sh setup-obsidian-sync.sh scripts/doctor.sh scripts/setup-herdr-config.sh scripts/setup-hermes-config.sh scripts/setup-pi-agent.sh scripts/setup-pi-profiles.sh scripts/setup-pi-subagents.sh scripts/setup-rex-safe-upgrade.sh scripts/setup-rexboard.sh scripts/setup-leaf.sh scripts/tests/agent-configs.test.sh scripts/tests/local-env.test.sh scripts/tests/pi-git-interceptor.test.sh scripts/tests/pi-profiles.test.sh scripts/tests/pi-scaffold.test.sh scripts/tests/pi-subagents.test.sh; do
+for s in dot setup.sh setup-linux.sh clone-repos.sh harden-vps.sh setup-obsidian-sync.sh scripts/doctor.sh scripts/setup-herdr-config.sh scripts/setup-hermes-config.sh scripts/setup-pi-agent.sh scripts/setup-pi-profiles.sh scripts/setup-pi-subagents.sh scripts/setup-rex-safe-upgrade.sh scripts/setup-rexboard.sh scripts/setup-leaf.sh scripts/setup-leaf-pi.sh scripts/tests/agent-configs.test.sh scripts/tests/local-env.test.sh scripts/tests/pi-git-interceptor.test.sh scripts/tests/pi-profiles.test.sh scripts/tests/pi-scaffold.test.sh scripts/tests/pi-subagents.test.sh; do
   [ -e "$ROOT/$s" ] || continue
   if [ -x "$ROOT/$s" ]; then PASS "executable: $s"; else WARN "not executable: $s (chmod +x $s)"; fi
 done
@@ -131,6 +131,17 @@ if have rex || have leaf || [ -e "$HOME/.local/bin/leaf" ]; then
     0) PASS "leaf: $(printf '%s' "$leaf_msg" | head -n 1)" ;;
     3) WARN "leaf not installed (optional: ./dot leaf --apply)" ;;
     *) WARN "leaf: $(printf '%s' "$leaf_msg" | grep -v '^leaf at .* matches the pinned' | head -n 1)" ;;
+  esac
+fi
+
+# Leaf's Pi integration (opt-in): checked only where Pi is set up.
+if [ -d "${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}" ]; then
+  leaf_pi_rc=0
+  leaf_pi_msg="$("$ROOT/scripts/setup-leaf-pi.sh" --check 2>&1)" || leaf_pi_rc=$?
+  case "$leaf_pi_rc" in
+    0) PASS "leaf pi: $(printf '%s' "$leaf_pi_msg" | tail -n 1)" ;;
+    3) WARN "leaf pi not installed (optional: ./dot leaf pi --apply)" ;;
+    *) WARN "leaf pi: $(printf '%s' "$leaf_pi_msg" | tail -n 1)" ;;
   esac
 fi
 
