@@ -363,18 +363,18 @@ class RunTests(unittest.TestCase):
         (markers / "68h.BLOCKED").write_text("68h BLOCKED: needs a key\n")
         old = NOW - dt.timedelta(hours=5)
         self.scenario = {"servers": {
-            "local": server(host_id="hid-hermes", sessions={"lane-a": {
+            "local": server(host_id="aaaa-1111", sessions={"lane-a": {
                 "Task A": [("b-task", {"records": [rec("working")], "screen": PI_WORKING})],
                 "PM": [("b-ask", {"records": [rec("done", old)], "screen": PI_SCREEN})],
                 "68h fix": [("b-68h", {"records": [rec("done")], "screen": PI_WORKING})],
                 "lane": [("b-sh", {"process": "zsh", "screen": "root@h | 20:33:34 >\n"})],
             }}),
-            "fw-label": server(host_id="hid-work", sessions={"acct": {
+            "fw-label": server(host_id="bbbb-3333", sessions={"acct": {
                 "PM": [("fw-1", {"records": [rec("working")], "screen": PI_SCREEN})],
                 "notes": [("fw-2", {"records": [rec("idle")], "screen": PI_SCREEN}),
                           ("fw-3", {"process": "leaf", "screen": PI_SCREEN})],
             }}),
-            "https://mac.example": server(host_id="hid-mac", sessions={"personal": {
+            "https://mac.example": server(host_id="aaaa-2222", sessions={"personal": {
                 "site": [("bm", {"records": [rec("working")], "screen": PI_WORKING})],
             }}),
         }}
@@ -389,8 +389,8 @@ class RunTests(unittest.TestCase):
                 "other": {"path": str(self.vault / "_board-other.md"), "title": "Other", "status_only": True},
             },
             "hosts": [
-                {"name": "hermes", "server": "local", "board": "main", "capture": True},
-                {"name": "mac", "server": "https://mac.example", "board": "main", "capture": True},
+                {"name": "hermes", "server": "local", "board": "main", "capture": True, "host_id": "aaaa-1111"},
+                {"name": "mac", "server": "https://mac.example", "board": "main", "capture": True, "host_id": "aaaa-2222"},
                 # capture: true is ignored on a status-only board.
                 {"name": "other", "server": "fw-label", "board": "other", "capture": True},
             ],
@@ -478,8 +478,8 @@ class RunTests(unittest.TestCase):
         r = self.run_board()
         self.assertEqual(r.returncode, 0, r.stderr)
         main = (self.vault / "_board.md").read_text()
-        self.assertRegex(main, r"\| mac \| — \| offline \| dial tcp: connection refused")
-        self.assertRegex(main, r"\| hermes \| — \| not read \| session gone: session went away")
+        self.assertRegex(main, r"\| mac \| — \| offline \| server.version failed")
+        self.assertRegex(main, r"\| hermes \| — \| not read \| session gone: session.view failed")
         self.assertIn("hermes 4 tabs (partial)", main)
         self.assertIn("lane-a › Task A", main)                    # hermes still listed
         self.assertRegex((self.vault / "_board-other.md").read_text(), r"\| other \| — \| offline \|")
@@ -507,12 +507,18 @@ class RunTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("not valid JSON", r.stderr)
         good = {"boards": {"a": {"path": str(self.d / "a.md")}, "b": {"path": str(self.d / "b.md"), "status_only": True}}}
+        (self.d / "real").mkdir()
+        (self.d / "link").symlink_to(self.d / "real")
         bad = [
             ({"hosts": [{"name": "x", "board": "a"}, {"name": "x", "server": "s", "board": "a"}]}, "used twice"),
             ({"hosts": [{"name": "x", "board": "a"}, {"name": "y", "server": "local", "board": "b"}]}, "same Rex server"),
             ({"hosts": [{"name": "x", "board": "a", "capture": "yes"}]}, "true or false"),
             ({"hosts": [{"name": "x", "board": "a"}], "boards": {"a": {"path": "/tmp/same.md"}, "b": {"path": "/tmp/same.md"}}},
              "two boards"),
+            ({"hosts": [{"name": "x", "board": "a"}],
+              "boards": {"a": {"path": str(self.d / "a.md"), "todoist": {"project": "A", "exclude_projects": ["B"]}}}},
+             "one of"),
+            ({"hosts": [{"name": "x", "board": "a"}], "boards": {"a": {"path": str(self.d / "link" / "a.md")}}}, "symlink"),
         ]
         for extra, msg in bad:
             self.config.write_text(json.dumps({**good, **extra}))
@@ -527,45 +533,59 @@ class RunTests(unittest.TestCase):
         return [c for c in self.calls() if c["bin"] == "rex" and c["server"] == server
                 and (block_method is None or c.get("block_method") == block_method)]
 
-    def test_capture_refused_for_an_alias_of_a_status_only_host(self):
+    def test_alias_of_a_status_only_host_gets_no_screen_reads(self):
         cfg = json.loads(self.config.read_text())
         cfg["hosts"][1]["server"] = "https://work.example"      # "mac" is really the status-only machine
         self.config.write_text(json.dumps(cfg))
         self.scenario["servers"]["https://work.example"] = "fw-label"
-        self.scenario["hosts_list"] = {"fw-label": ["https://work.example"]}
         self.write_scenario()
         self.assertEqual(self.run_board().returncode, 0)
         self.assertFalse(self.board_calls("https://work.example", "format"))
-        self.assertIn("same Rex server as a status-only host", (self.vault / "_board.md").read_text())
+        main = (self.vault / "_board.md").read_text()
+        self.assertIn("isn't this host's pinned host_id", main)
+        self.assertNotIn("Want me", main.split("## Tabs")[1].split("## Todoist")[0].replace("lane-a › PM", ""))
 
-    def test_blocks_on_a_status_only_machine_are_not_captured(self):
+    def test_blocks_from_another_machine_are_not_captured(self):
         # A block on the main host that actually runs on the status-only machine.
-        self.scenario["servers"]["local"]["blocks"]["b-task"]["host_id"] = "hid-work"
+        self.scenario["servers"]["local"]["blocks"]["b-task"]["host_id"] = "bbbb-3333"
+        self.scenario["servers"]["fw-label"]["offline"] = True     # identity doesn't depend on seeing it
         self.write_scenario()
-        self.assertEqual(self.run_board().returncode, 0)
-        local_formats = self.board_calls("local", "format")
-        self.assertTrue(local_formats)
-        self.assertNotIn("Done. The PR is open.", [l for l in (self.vault / "_board.md").read_text().splitlines() if "Task A" in l][0])
-        state = json.loads((self.state / "state.json").read_text())
-        self.assertEqual(state["restricted_host_ids"], ["hid-work"])
-        # Remembered: even with the status-only host offline, the block stays uncaptured.
-        self.scenario["servers"]["fw-label"]["offline"] = True
-        self.write_scenario()
-        self.log.unlink()
         self.assertEqual(self.run_board().returncode, 0)
         self.assertEqual(len(self.board_calls("local", "format")), 3)   # the other three local blocks
+        task_row = [l for l in (self.vault / "_board.md").read_text().splitlines() if "Task A" in l and l.startswith("| hermes")][0]
+        self.assertNotIn("Done. The PR is open.", task_row)
 
-    def test_status_only_errors_are_generic(self):
+    def test_rex_errors_are_never_shown_or_logged(self):
         self.scenario["servers"]["fw-label"]["offline"] = True
         self.scenario["servers"]["fw-label"]["err"] = "secret detail from the work machine"
+        self.scenario["servers"]["https://mac.example"]["offline"] = True
+        self.scenario["servers"]["https://mac.example"]["err"] = "secret detail from the mac"
         self.scenario["servers"]["local"]["blocks"]["b-task"]["status_fails"] = True
         self.write_scenario()
         self.assertEqual(self.run_board().returncode, 0)
         other = (self.vault / "_board-other.md").read_text()
+        main = (self.vault / "_board.md").read_text()
         self.assertRegex(other, r"\| other \| — \| offline \| server.version failed \|")
-        self.assertNotIn("secret", other + (self.state / "board.log").read_text())
+        self.assertRegex(main, r"\| mac \| — \| offline \| server.version failed \|")
+        self.assertNotIn("secret", other + main + (self.state / "board.log").read_text())
+        self.assertNotIn("private detail", main)
         # A status read that fails is "not read", not Idle.
-        self.assertRegex((self.vault / "_board.md").read_text(), r"\| lane-a › Task A \| not read \| status not read")
+        self.assertRegex(main, r"\| lane-a › Task A \| not read \| status not read: block.method failed")
+
+    def test_capture_needs_a_pinned_host_id(self):
+        cfg = json.loads(self.config.read_text())
+        del cfg["hosts"][0]["host_id"]
+        self.config.write_text(json.dumps(cfg))
+        r = self.run_board("--check-config")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("needs its Rex host_id", r.stderr)
+
+    def test_host_ids_helper(self):
+        r = self.run_board("--host-ids")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("hermes: aaaa-1111", r.stdout)
+        self.assertIn("other: bbbb-3333", r.stdout)
+        self.assertFalse([c for c in self.calls() if c.get("block_method") == "format"])
 
     def test_empty_todoist_allowlist_lists_nothing(self):
         cfg = json.loads(self.config.read_text())

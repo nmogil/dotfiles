@@ -1,5 +1,5 @@
 {
-  "_comment": "Copy to ~/.config/rex-status-board/config.json and edit. Local only: host addresses, vault paths and board names stay out of git. See docs/rex-status-board.md.",
+  "_comment": "Copy to ~/.config/rex-status-board/config.json and edit. Local only: host addresses, vault paths and board names stay out of git. A capture host needs its Rex host_id (rex-status-board --host-ids). See docs/rex-status-board.md.",
   "timezone": "America/New_York",
   "stall_hours": 2,
   "handoff_context_pct": 70,
@@ -34,13 +34,15 @@
       "name": "server",
       "server": "local",
       "board": "main",
-      "capture": true
+      "capture": true,
+      "host_id": "00000000-0000-0000-0000-000000000000"
     },
     {
       "name": "laptop",
       "server": "https://laptop-rex.example.ts.net",
       "board": "main",
-      "capture": true
+      "capture": true,
+      "host_id": "00000000-0000-0000-0000-000000000000"
     },
     {
       "name": "other",

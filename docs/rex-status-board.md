@@ -42,12 +42,14 @@ names stay out of this repo.
 | `hosts[].name` | the Machine column; unique |
 | `hosts[].server` | `local` (this machine), a `rex hosts` label, or a Rex server address; unique |
 | `hosts[].capture` | `true`: read the live screen for model, context % and the last message (ignored on a status-only board) |
+| `hosts[].host_id` | required with `capture: true`: the Rex host id of that machine (`rex-status-board --host-ids` prints them). Only blocks running on it are captured |
 | `stall_hours`, `handoff_context_pct` | defaults 2 and 70 |
 | `timeout_s`, `host_budget_s` | per call (15) and per host per run (120); hosts are read in parallel |
 
 The config is checked strictly: duplicate host names or servers, two boards
 on one path, `capture`/`status_only` values other than `true` or `false`
-(`null` included), and unknown Todoist keys are errors.
+(`null` included), `capture: true` without a `host_id`, and more than one
+Todoist key are errors.
 
 ## Where the data comes from
 
@@ -68,16 +70,14 @@ Status-only hosts get no `format`, `title` or other content call. Rex has no
 narrower status call: the `program_status` reply also carries the program's
 status message, and the `process` reply its path and working
 directory. The board drops those on arrival; they're never logged, kept or
-written. Errors from those hosts are reduced to the failed call's name
-(`server.version failed`), so no stderr text from that machine is written.
+written. Rex's error text is never shown or logged for any host, only which
+call failed (`server.version failed`, `session.view timed out`).
 
-Screens are read only after every host's status is in, and never from:
-
-- a capture host that may be the same Rex server as a status-only host (its
-  label, `rex hosts` endpoints, hostname or IP address match): that host's
-  screens are skipped for the run, with a `not read` row;
-- a block whose Rex host id belongs to a status-only machine. Those ids are
-  remembered in the state file, so this holds while that machine is offline.
+A screen is read only from a block whose Rex host id (from `session.view`) is
+the `host_id` pinned for its capture host. A server address that turns out to
+be another machine, or a block that runs on another machine, is left unread
+and counted in a `not read` row. The check needs nothing from the
+status-only machine, so it holds while that machine is offline.
 
 rexboard itself isn't run: its snapshot (`rexboard ls --direct`) fetches
 terminal titles and status messages from every `rex hosts` entry, and can
@@ -133,7 +133,8 @@ log. Past-deadline asks are flagged. The board never edits these files.
 - A board is written to a temp file and renamed into place, and only when the
   file on disk says something different (ignoring the "Updated" line). An
   existing board keeps its permissions; a new one is `0600`. A board path
-  that is a symlink or not a regular file is refused, not followed.
+  that is a symlink or not a regular file, or whose directory goes through a
+  symlink, is refused, not followed.
 - One line per run in `~/.local/state/board/board.log` (rotated at 1 MB):
   duration, tabs per host or `offline`, boards written or unchanged; then any
   warnings. `journalctl --user -u rex-status-board` has the unit's side.
@@ -148,6 +149,7 @@ log. Past-deadline asks are flagged. The board never edits these files.
 python3 scripts/tests/rex-status-board.test.py   # parsing, states, full runs with a fake rex and todoist
 bash scripts/tests/rex-status-board-setup.test.sh  # installer: temp HOME, stub systemctl
 rex-status-board --check-config                    # validate the local config
+rex-status-board --host-ids                        # Rex host ids per configured host (read-only)
 rex-status-board --dry-run                         # print the boards; no files, state, log or lock
 ./dot board --check
 ```

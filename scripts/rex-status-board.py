@@ -27,8 +27,11 @@ States (one per tab):
 
 Hosts on a status-only board are asked for nothing but session and tab labels,
 each block's program status and, for a block with no status, the name of its
-foreground program. Their screens, titles and status messages are never
-requested.
+foreground program. Their screens and titles are never requested. A screen is
+read only from a block whose Rex host id is the `host_id` pinned for a
+capture host in the config, so a misconfigured or aliased server can't make
+the board read another machine's screens. Rex's error text is never shown or
+logged, only which call failed.
 
 Every rex call passes --autostart=false: a run never starts a Rex server.
 
@@ -47,7 +50,6 @@ import hashlib
 import json
 import os
 import re
-import socket
 import stat
 import subprocess
 import sys
@@ -55,7 +57,6 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Any, Iterable
-from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
 
@@ -109,6 +110,7 @@ class HostConfig:
     capture: bool        # may we read the tab's screen? Never on a status-only board.
     server: str | None   # a `rex hosts` label or server address; None = this machine
     restricted: bool = False   # on a status-only board: labels and status only
+    host_id: str | None = None # capture hosts: the Rex host id whose blocks' screens may be read
 
 
 @dataclasses.dataclass(frozen=True)
@@ -160,15 +162,17 @@ def check_todoist_spec(spec: Any, board: str) -> dict[str, Any] | None:
             raise BoardError(f"rex-status-board: board {board!r}: todoist {key} must be a list of names")
     if "project" in spec and not isinstance(spec["project"], str):
         raise BoardError(f"rex-status-board: board {board!r}: todoist project must be a name")
-    if "projects" in spec and "exclude_projects" in spec:
-        raise BoardError(f"rex-status-board: board {board!r}: todoist takes projects or exclude_projects, not both")
+    if len(spec) > 1:
+        raise BoardError(f"rex-status-board: board {board!r}: todoist takes one of projects, exclude_projects or project")
     return spec
 
 
 def board_path(p: str) -> Path:
-    """The board file's path with its directory resolved but the file itself not followed."""
-    raw = _expand(p)
-    return raw.parent.resolve() / raw.name
+    """The board file's absolute path. No part of its directory may be a symlink."""
+    raw = Path(os.path.abspath(_expand(p)))
+    if raw.parent.resolve() != raw.parent:
+        raise BoardError(f"rex-status-board: board directory {raw.parent} goes through a symlink; use its real path")
+    return raw
 
 
 def load_config(path: Path) -> Config:
@@ -225,9 +229,13 @@ def load_config(path: Path) -> Config:
             raise BoardError(f"rex-status-board: hosts {servers[server]!r} and {name!r} are the same Rex server")
         servers[server] = name
         status_only = boards[h["board"]].status_only
-        capture = _bool(h, "capture", f"host {name!r} capture", False)
-        hosts.append(HostConfig(name=name, board=h["board"], capture=capture and not status_only, server=server,
-                                restricted=status_only))
+        capture = _bool(h, "capture", f"host {name!r} capture", False) and not status_only
+        host_id = h.get("host_id")
+        if capture and not (isinstance(host_id, str) and re.fullmatch(r"[0-9a-f-]{8,}", host_id)):
+            raise BoardError(f"rex-status-board: host {name!r} has capture: true, so it needs its Rex host_id "
+                             f"(run rex-status-board --host-ids)")
+        hosts.append(HostConfig(name=name, board=h["board"], capture=capture, server=server,
+                                restricted=status_only, host_id=host_id if capture else None))
     if not hosts:
         raise BoardError("rex-status-board: config has no hosts")
     try:
@@ -276,14 +284,13 @@ def short_error(err: str) -> str:
 class Rex:
     """Read-only Rex API calls for one server. Never starts a server.
 
-    With quiet=True (status-only hosts) errors carry a fixed message, not Rex's
-    stderr, so nothing from that machine reaches a board or the log."""
+    Errors say which call failed or timed out, never Rex's stderr, so nothing
+    a remote machine prints reaches a board or the log."""
 
-    def __init__(self, cfg: Config, server: str | None, deadline: float, quiet: bool = False):
+    def __init__(self, cfg: Config, server: str | None, deadline: float):
         self.cfg = cfg
         self.server = server
         self.deadline = deadline   # time.monotonic() after which calls stop
-        self.quiet = quiet
 
     def call(self, method: str, params: dict[str, Any] | None = None) -> Any:
         left = self.deadline - time.monotonic()
@@ -300,7 +307,7 @@ class Rex:
         if not r.ok:
             if "timed out" in r.err:
                 raise BoardError(f"{method} timed out")
-            raise BoardError(f"{method} failed" if self.quiet else short_error(r.err))
+            raise BoardError(f"{method} failed")
         try:
             return json.loads(r.out)
         except json.JSONDecodeError:
@@ -426,7 +433,7 @@ def collect_host(cfg: Config, h: HostConfig) -> HostResult:
     Calls made: server.version, session.list, session.view, and per block
     program_status. A block with no status gets `process` (only its foreground
     program's name is kept). Nothing else."""
-    rex = Rex(cfg, h.server, time.monotonic() + cfg.host_budget_s, quiet=h.restricted)
+    rex = Rex(cfg, h.server, time.monotonic() + cfg.host_budget_s)
     res = HostResult(h, [])
     try:
         try:
@@ -470,59 +477,24 @@ def read_status(rex: Rex, t: Tab) -> None:
             t.program = str(fg.get("name") or "").lstrip("-")
 
 
-def server_addresses(cfg: Config, server: str | None, labels: dict[str, list[str]]) -> set[str]:
-    """Every name and address a host setting can stand for: its label's endpoints, their hostnames and IPs."""
-    if server is None:
-        names = {"local", socket.gethostname().lower()}
-    else:
-        names = {server.lower()}
-        for endpoint in labels.get(server, []):
-            names.add(endpoint.lower())
-    out = set()
-    for n in names:
-        out.add(n)
-        host = (urlparse(n).hostname if "://" in n else n.split(":")[0]) or n
-        out.add(host.rstrip("."))
-        out.add(host.split(".")[0])
-        with contextlib.suppress(OSError, UnicodeError):
-            for info in socket.getaddrinfo(host, None):
-                out.add(str(info[4][0]))
-    return out
+def capture_screens(cfg: Config, results: list[HostResult]) -> None:
+    """Read the live screen of each block on a capture host whose Rex host id is that host's pinned host_id.
 
-
-def capture_screens(cfg: Config, results: list[HostResult], known_restricted: set[str], log: list[str]) -> set[str]:
-    """Read the live screen of every tab on capture hosts, except any that might be a status-only machine.
-
-    A capture host that is the same server as a status-only host (a label and
-    an address for one machine, say) gets no screen reads at all. A block whose
-    Rex host id belongs to a status-only machine, now or in an earlier run,
-    is skipped. Returns the status-only host ids seen, to remember."""
-    restricted_hosts = [r.host for r in results if r.host.restricted]
-    restricted_ids = set(known_restricted)
-    for r in results:
-        if r.host.restricted:
-            restricted_ids |= {t.host_id for t in r.tabs if t.host_id}
-    labels: dict[str, list[str]] = {}
-    if restricted_hosts:
-        with contextlib.suppress(BoardError):
-            for entry in Rex(cfg, None, time.monotonic() + cfg.timeout_s).call("hosts.list").get("hosts", []):
-                labels[str(entry.get("label"))] = [str(e) for e in entry.get("endpoints", [])]
-    restricted_addrs = set().union(*(server_addresses(cfg, h.server, labels) for h in restricted_hosts)) if restricted_hosts else set()
+    Any other block (one running on another machine, or every block of a
+    server that isn't the machine the config says) is left unread."""
 
     def capture(r: HostResult) -> None:
         h = r.host
         if not h.capture or r.offline:
             return
-        if restricted_hosts and server_addresses(cfg, h.server, labels) & restricted_addrs:
-            r.gaps.append("screens not read: this may be the same Rex server as a status-only host")
-            log.append(f"{h.name}: capture refused: server matches a status-only host")
-            return
         rex = Rex(cfg, h.server, time.monotonic() + cfg.host_budget_s)
+        skipped = 0
         for t in r.tabs:
             if t.read_error or not t.session_id or not t.block_id:
                 continue
-            if restricted_hosts and (not t.host_id or t.host_id in restricted_ids):
-                t.screen_error = "skipped: runs on a status-only machine" if t.host_id else "skipped: no host id"
+            if t.host_id != h.host_id:
+                skipped += 1
+                t.screen_error = "skipped: not the pinned host"
                 continue
             try:
                 screen = rex.block(t.session_id, t.block_id, "format", {
@@ -531,10 +503,11 @@ def capture_screens(cfg: Config, results: list[HostResult], known_restricted: se
                 read_screen(t, screen)
             except BoardError as e:
                 t.screen_error = str(e)
+        if skipped:
+            r.gaps.append(f"screens not read for {skipped} block(s) whose Rex host id isn't this host's pinned host_id")
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(results))) as pool:
         list(pool.map(capture, results))
-    return restricted_ids
 
 
 def collect_all(cfg: Config) -> list[HostResult]:
@@ -1179,6 +1152,8 @@ def write_if_changed(path: Path, text: str) -> bool:
 
     Keeps an existing file's permissions; a new board is 0600."""
     mode = 0o600
+    if path.parent.resolve() != path.parent:
+        raise OSError(f"{path.parent} goes through a symlink; not writing through it")
     if path.is_symlink() or (path.exists() and not path.is_file()):
         raise OSError(f"{path} is a symlink or not a regular file; not writing through it")
     try:
@@ -1249,8 +1224,7 @@ def run(cfg: Config, state_dir: Path, dry_run: bool) -> int:
         prev = {}
 
     results = collect_all(cfg)
-    known = set(prev.get("restricted_host_ids", [])) if isinstance(prev, dict) else set()
-    restricted_ids = capture_screens(cfg, results, known, log)
+    capture_screens(cfg, results)
     tabs = [t for r in results for t in r.tabs]
     prev_tabs = prev.get("tabs", {}) if isinstance(prev, dict) and prev.get("v") == STATE_VERSION else {}
     tab_state = update_activity(tabs, prev_tabs, now)
@@ -1274,8 +1248,7 @@ def run(cfg: Config, state_dir: Path, dry_run: bool) -> int:
     state_dir.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".state.", dir=state_dir)
     with os.fdopen(fd, "w") as f:
-        json.dump({"v": STATE_VERSION, "last_run": now.isoformat(), "tabs": tab_state,
-                   "restricted_host_ids": sorted(restricted_ids)}, f, indent=1)
+        json.dump({"v": STATE_VERSION, "last_run": now.isoformat(), "tabs": tab_state}, f, indent=1)
     os.replace(tmp, state_dir / "state.json")
     per_host = " ".join(f"{r.host.name}={'offline' if r.offline else len(r.tabs)}{'(partial)' if r.gaps else ''}"
                         for r in results)
@@ -1290,14 +1263,36 @@ def run(cfg: Config, state_dir: Path, dry_run: bool) -> int:
     return exit_code
 
 
+def print_host_ids(config_path: Path) -> int:
+    """Read-only: which Rex host ids each configured server's blocks run on. Never reads screens."""
+    try:
+        raw = json.loads(config_path.read_text())
+    except (OSError, json.JSONDecodeError) as e:
+        print(f"rex-status-board: can't read {config_path}: {e}", file=sys.stderr)
+        return 1
+    cfg = Config(hosts=(), boards={}, timezone=ZoneInfo("UTC"), stall_hours=2, handoff_context_pct=70,
+                 rex_bin=str(raw.get("rex_bin", "rex")), todoist_bin="todoist", timeout_s=15, host_budget_s=60)
+    for h in raw.get("hosts") or []:
+        server = h.get("server", h.get("rexboard_host"))
+        server = None if server in (None, "", "local") else server
+        res = collect_host(cfg, HostConfig(name=str(h.get("name")), board="", capture=False, server=server))
+        ids = sorted({t.host_id for t in res.tabs if t.host_id})
+        print(f"{h.get('name')}: {'offline' if res.offline else ', '.join(ids) or 'no blocks'}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="rex-status-board", description=__doc__.split("\n\n")[0])
     ap.add_argument("--config", type=Path, default=None, help="default: $XDG_CONFIG_HOME/rex-status-board/config.json")
     ap.add_argument("--state-dir", type=Path, default=DEFAULT_STATE_DIR)
     ap.add_argument("--dry-run", action="store_true", help="print the boards; write nothing (no state, log or lock)")
     ap.add_argument("--check-config", action="store_true", help="validate the config and exit")
+    ap.add_argument("--host-ids", action="store_true",
+                    help="print the Rex host ids of each configured host's blocks (for host_id) and exit")
     args = ap.parse_args(argv)
     config_path = args.config or default_config_path()
+    if args.host_ids:
+        return print_host_ids(config_path)
     try:
         cfg = load_config(config_path)
     except BoardError as e:
