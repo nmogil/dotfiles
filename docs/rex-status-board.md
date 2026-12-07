@@ -38,7 +38,7 @@ names stay out of this repo.
 | `boards.<name>.status_only` | `true`: its hosts are asked only for labels, program status and, where there's no status, the foreground program's name |
 | `boards.<name>.asks` | `_asks.md` files whose open rows go at the top |
 | `boards.<name>.marker_dirs` | where `<task>.WAITING`, `.BLOCKED`, `.DONE` and `<task>-…-TASK.md` live (searched two levels down) |
-| `boards.<name>.todoist` | optional, read-only: `{"exclude_projects": [...]}` lists open tasks of every other project, grouped by project; `{"projects": [...]}` lists only those (an empty list lists nothing) |
+| `boards.<name>.todoist` | optional, read-only. `{"projects": [...]}` lists those projects in full; `{"exclude_projects": [...]}` every other project in full; `{"project": "..."}` one project. Add `"due_today_or_overdue": true` to also list, as one group, every open task due today or earlier (ET) from the other projects, minus `exclude_projects`: e.g. `{"projects": ["Needs Noah"], "due_today_or_overdue": true, "exclude_projects": ["Other work"]}` |
 | `hosts[].name` | the Machine column; unique |
 | `hosts[].server` | `local` (this machine), a `rex hosts` label, or a Rex server address; unique |
 | `hosts[].capture` | `true`: read the live screen for model, context % and the last message (ignored on a status-only board) |

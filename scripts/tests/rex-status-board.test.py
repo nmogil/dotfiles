@@ -354,11 +354,16 @@ args = sys.argv[1:]
 with open(os.environ["FAKE_LOG"], "a") as log:
     log.write(json.dumps({"bin": "todoist", "args": args}) + "\n")
 if args[0] == "projects":
-    print(json.dumps({"results": [{"id": "p1", "name": "Inbox"}, {"id": "p2", "name": "Work"}, {"id": "p3", "name": "Home"}]}))
+    print(json.dumps({"results": [{"id": "p1", "name": "Inbox"}, {"id": "p2", "name": "Work"}, {"id": "p3", "name": "Home"},
+                                  {"id": "p4", "name": "Needs Noah"}]}))
 elif args[0] == "list":
     print(json.dumps({"results": [{"content": "Call the bank", "labels": ["noah"], "due": {"date": "2026-12-08"}, "project_id": "p3"},
                                   {"content": "Delegate: tidy notes", "labels": ["agent"], "project_id": "p1"},
-                                  {"content": "Work-only task", "labels": [], "project_id": "p2"}], "next_cursor": None}))
+                                  {"content": "Work-only task", "labels": [], "project_id": "p2", "due": {"date": "2000-01-01"}},
+                                  {"content": "Decide on the gate", "labels": ["agent"], "project_id": "p4"},
+                                  {"content": "Pay the old bill", "labels": [], "project_id": "p1", "due": {"date": "2000-01-02T15:00:00Z"}},
+                                  {"content": "Future thing", "labels": [], "project_id": "p3", "due": {"date": "2999-01-01"}}],
+                      "next_cursor": None}))
 else:
     print("write command refused by test", file=sys.stderr); sys.exit(9)
 """
@@ -473,9 +478,9 @@ class RunTests(unittest.TestCase):
         self.assertRegex(main, r"\| hermes \| lane-a › lane \| Idle \|  \| zsh \|")
         self.assertRegex(main, r"\| mac \| personal › site \| Working \|")
         self.assertIn("claude-opus-5-5 · high · 74%", main)
-        self.assertIn("### Home (1)", main)
+        self.assertIn("### Home (2)", main)
         self.assertIn("- Call the bank · due 2026-12-08 · `noah`", main)
-        self.assertIn("### Inbox (1)", main)
+        self.assertIn("### Inbox (2)", main)
         self.assertNotIn("Work-only task", main)                  # excluded project
         self.assertNotIn("acct", main)
         # Status-only board: labels, program, status.
@@ -588,6 +593,9 @@ class RunTests(unittest.TestCase):
             ({"hosts": [{"name": "x", "board": "a"}],
               "boards": {"a": {"path": str(self.d / "a.md"), "todoist": {"project": "A", "exclude_projects": ["B"]}}}},
              "one of"),
+            ({"hosts": [{"name": "x", "board": "a"}],
+              "boards": {"a": {"path": str(self.d / "a.md"), "todoist": {"project": "A", "due_today_or_overdue": True}}}},
+             "use projects"),
             ({"hosts": [{"name": "x", "board": "a"}], "boards": {"a": {"path": str(self.d / "link" / "a.md")}}}, "symlink"),
         ]
         for extra, msg in bad:
@@ -692,6 +700,28 @@ class RunTests(unittest.TestCase):
         main = (self.vault / "_board.md").read_text()
         self.assertIn("No open tasks.", main)
         self.assertNotIn("Call the bank", main)
+
+    def test_todoist_needs_noah_plus_due(self):
+        cfg = json.loads(self.config.read_text())
+        cfg["boards"]["main"]["todoist"] = {"projects": ["Needs Noah"], "due_today_or_overdue": True,
+                                            "exclude_projects": ["Work"]}
+        self.config.write_text(json.dumps(cfg))
+        self.assertEqual(self.run_board().returncode, 0)
+        section = (self.vault / "_board.md").read_text().split("## Todoist inbox (Noah)")[1].split("## How states")[0]
+        self.assertIn("### Needs Noah (1)", section)
+        self.assertIn("- Decide on the gate · `agent`", section)
+        self.assertIn("### Due today or overdue (1)", section)
+        self.assertIn("- Pay the old bill · _Inbox_ · due 2000-01-02T15:00:00Z", section)
+        for absent in ("Work-only task", "Future thing", "Call the bank"):   # excluded project, not due yet
+            self.assertNotIn(absent, section)
+        self.assertEqual({c["args"][0] for c in self.calls() if c["bin"] == "todoist"}, {"projects", "list"})
+
+    def test_todoist_due_date_parsing(self):
+        et = ZoneInfo("America/New_York")
+        self.assertEqual(rsb.task_due_date({"due": {"date": "2026-12-08"}}, et), dt.date(2026, 12, 8))
+        self.assertEqual(rsb.task_due_date({"due": {"date": "2026-12-08T03:00:00Z"}}, et), dt.date(2026, 12, 7))
+        self.assertEqual(rsb.task_due_date({"due": {"date": "2026-12-08T11:00:00"}}, et), dt.date(2026, 12, 8))
+        self.assertIsNone(rsb.task_due_date({"due": None}, et))
 
     def test_board_symlink_is_refused(self):
         target = self.d / "outside.md"

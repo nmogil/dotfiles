@@ -160,15 +160,24 @@ def _bool(obj: dict[str, Any], key: str, what: str, default: bool) -> bool:
 def check_todoist_spec(spec: Any, board: str) -> dict[str, Any] | None:
     if spec is None:
         return None
-    if not isinstance(spec, dict) or not set(spec) <= {"projects", "exclude_projects", "project"}:
-        raise BoardError(f"rex-status-board: board {board!r}: todoist takes projects or exclude_projects")
+    if not isinstance(spec, dict) or not set(spec) <= {"projects", "exclude_projects", "project", "due_today_or_overdue"}:
+        raise BoardError(f"rex-status-board: board {board!r}: todoist takes projects, exclude_projects, "
+                         "project or due_today_or_overdue")
     for key in ("projects", "exclude_projects"):
         if key in spec and not (isinstance(spec[key], list) and all(isinstance(x, str) for x in spec[key])):
             raise BoardError(f"rex-status-board: board {board!r}: todoist {key} must be a list of names")
     if "project" in spec and not isinstance(spec["project"], str):
         raise BoardError(f"rex-status-board: board {board!r}: todoist project must be a name")
-    if len(spec) > 1:
+    due = spec.get("due_today_or_overdue", False)
+    if not isinstance(due, bool):
+        raise BoardError(f"rex-status-board: board {board!r}: todoist due_today_or_overdue must be true or false")
+    selectors = [k for k in ("projects", "exclude_projects", "project") if k in spec]
+    # Without the due list, exactly one selector. With it, "projects" are listed
+    # in full and "exclude_projects" are left out of the due list.
+    if not due and len(selectors) > 1:
         raise BoardError(f"rex-status-board: board {board!r}: todoist takes one of projects, exclude_projects or project")
+    if due and "project" in spec:
+        raise BoardError(f"rex-status-board: board {board!r}: with due_today_or_overdue use projects, not project")
     return spec
 
 
@@ -1022,11 +1031,16 @@ def update_activity(tabs: list[Tab], prev: dict[str, Any], now: dt.datetime) -> 
 TodoistGroups = list[tuple[str, list[dict[str, Any]]]]
 
 
-def todoist_open_tasks(cfg: Config, spec: dict[str, Any]) -> TodoistGroups | str:
-    """Open tasks grouped by project, read-only (`todoist projects` and `todoist list` only).
+def todoist_open_tasks(cfg: Config, spec: dict[str, Any], today: dt.date | None = None) -> TodoistGroups | str:
+    """Open tasks in groups, read-only (`todoist projects` and `todoist list` only).
 
-    spec: {"projects": [names]} to list only those, or {"exclude_projects": [names]}
-    to list every other project ({"project": name} works too)."""
+    spec:
+      {"projects": [names]}           those projects, in full ([] lists nothing)
+      {"exclude_projects": [names]}   every other project, in full
+      {"project": name}               one project
+      add "due_today_or_overdue": true to also list, as one group, every task
+      due today or earlier (ET) from the other projects, except exclude_projects.
+    """
     r = run_cmd([cfg.todoist_bin, "projects"], cfg.timeout_s)
     if not r.ok:
         return f"Todoist unavailable ({short_error(r.err)})"
@@ -1036,22 +1050,25 @@ def todoist_open_tasks(cfg: Config, spec: dict[str, Any]) -> TodoistGroups | str
         names = {p["id"]: p["name"] for p in projects}
     except (json.JSONDecodeError, KeyError, TypeError, AttributeError):
         return "Todoist projects reply was not understood"
-    if "projects" in spec:
-        include: list[str] | None = list(spec["projects"])   # an empty list means none
-    elif "project" in spec:
-        include = [spec["project"]]
-    else:
-        include = None
+    due_list = bool(spec.get("due_today_or_overdue"))
     exclude = set(spec.get("exclude_projects") or [])
-    wanted = [pid for pid, n in names.items() if (n in include if include is not None else n not in exclude)]
-    if not wanted:
+    if "projects" in spec:
+        full = [pid for pid, n in names.items() if n in spec["projects"]]
+    elif "project" in spec:
+        full = [pid for pid, n in names.items() if n == spec["project"]]
+    elif not due_list:
+        full = [pid for pid, n in names.items() if n not in exclude]
+    else:
+        full = []
+    due_from = [pid for pid, n in names.items() if pid not in full and n not in exclude] if due_list else []
+    if not full and not due_from:
         return []
     tasks: list[dict[str, Any]] = []
     cursor = None
     for _ in range(20):
         argv = [cfg.todoist_bin, "list", "--limit", "200"]
-        if include and len(wanted) == 1:
-            argv += ["--project-id", str(wanted[0])]
+        if len(full) == 1 and not due_from:
+            argv += ["--project-id", str(full[0])]
         if cursor:
             argv += ["--cursor", cursor]
         r = run_cmd(argv, cfg.timeout_s)
@@ -1066,13 +1083,38 @@ def todoist_open_tasks(cfg: Config, spec: dict[str, Any]) -> TodoistGroups | str
         cursor = page.get("next_cursor") if isinstance(page, dict) else None
         if not cursor:
             break
+
+    def order(x: dict[str, Any]) -> tuple:
+        return (x.get("child_order", 0), x.get("added_at") or "")
+
     groups: TodoistGroups = []
-    for pid in wanted:
-        mine = [x for x in tasks if x.get("project_id") == pid]
-        mine.sort(key=lambda x: (x.get("child_order", 0), x.get("added_at") or ""))
+    for pid in full:
+        mine = sorted((x for x in tasks if x.get("project_id") == pid), key=order)
         if mine:
             groups.append((names[pid], mine))
+    if due_from:
+        today = today or dt.datetime.now(cfg.timezone).date()
+        due = []
+        for x in tasks:
+            d = task_due_date(x, cfg.timezone)
+            if x.get("project_id") in due_from and d is not None and d <= today:
+                due.append({**x, "_project": names[x["project_id"]], "_due": d})
+        due.sort(key=lambda x: (x["_due"], x["_project"], order(x)))
+        groups.append(("Due today or overdue", due))
     return groups
+
+
+def task_due_date(task: dict[str, Any], tz: ZoneInfo) -> dt.date | None:
+    """A Todoist task's due date in ET: "2026-12-08", or a date-time (UTC "…Z" is converted)."""
+    s = (task.get("due") or {}).get("date") if isinstance(task.get("due"), dict) else None
+    if not isinstance(s, str) or len(s) < 10:
+        return None
+    if "T" in s and (s.endswith("Z") or re.search(r"[+-]\d\d:\d\d$", s)):
+        at = parse_time(s)
+        return at.astimezone(tz).date() if at else None
+    with contextlib.suppress(ValueError):
+        return dt.date.fromisoformat(s[:10])
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -1191,17 +1233,21 @@ def render_main(cfg: Config, board: BoardConfig, results: list[HostResult], asks
         if isinstance(todoist, str):
             out.append(todoist)
             out.append("")
-        elif not todoist:
+        elif not any(tasks for _, tasks in todoist):
             out.append("No open tasks.")
             out.append("")
         else:
             for project, tasks in todoist:
                 out.append(f"### {cell(project)} ({len(tasks)})")
                 out.append("")
+                if not tasks:
+                    out.append("None.")
                 for task in tasks:
                     labels = " ".join(f"`{cell(l)}`" for l in task.get("labels") or [])
                     due = (task.get("due") or {}).get("date")
                     bits = [cell(task.get("content"), 160)]
+                    if task.get("_project"):
+                        bits.append(f"_{cell(task['_project'])}_")
                     if due:
                         bits.append(f"due {cell(due)}")
                     if labels:
