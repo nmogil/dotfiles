@@ -1,0 +1,59 @@
+{
+  "_comment": "Copy to ~/.config/rex-status-board/config.json and edit. Local only: host addresses, vault paths and board names stay out of git. Capture and status-only hosts need their Rex host_id (rex-status-board --host-ids). See docs/rex-status-board.md.",
+  "timezone": "America/New_York",
+  "stall_hours": 2,
+  "handoff_context_pct": 70,
+  "boards": {
+    "main": {
+      "path": "~/vault/Streams/_board.md",
+      "title": "Status board",
+      "asks": [
+        "~/vault/Streams/lane-a/_asks.md",
+        "~/vault/Streams/lane-b/_asks.md"
+      ],
+      "marker_dirs": [
+        "~/.local/state/streams"
+      ],
+      "todoist": {
+        "projects": [
+          "Needs Noah"
+        ],
+        "due_today_or_overdue": true,
+        "exclude_projects": [
+          "Other work"
+        ]
+      },
+      "see_also": [
+        "Status-only tabs: [[_board-other]]"
+      ]
+    },
+    "other": {
+      "path": "~/vault/Streams/_board-other.md",
+      "title": "Status board: other machine (Rex status only)",
+      "status_only": true
+    }
+  },
+  "hosts": [
+    {
+      "name": "server",
+      "server": "local",
+      "board": "main",
+      "capture": true,
+      "host_id": "00000000-0000-0000-0000-000000000000"
+    },
+    {
+      "name": "laptop",
+      "server": "https://laptop-rex.example.ts.net",
+      "board": "main",
+      "capture": true,
+      "host_id": "00000000-0000-0000-0000-000000000000"
+    },
+    {
+      "name": "other",
+      "server": "other-host-label",
+      "board": "other",
+      "capture": false,
+      "host_id": "11111111-1111-1111-1111-111111111111"
+    }
+  ]
+}

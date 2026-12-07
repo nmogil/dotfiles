@@ -152,6 +152,7 @@ private-endpoint patterns you want `./dot pi doctor` to reject in
 | `scripts/rex-safe-upgrade.py`, `templates/pi-rex/`, `scripts/setup-rex-safe-upgrade.sh` | Restart Rex onto a new version once no agent's work would be lost, and list each agent's resume command (`./dot rex ...`, `docs/rex-safe-upgrade.md`) |
 | `scripts/rex-status-smoke.py` | Live check that Rex shows Pi as blocked while `ask_user_question` waits (`./dot rex status-smoke`, `docs/pi-rex-status.md`) |
 | `config/rexboard/release.pins`, `scripts/setup-rexboard.sh` | rexboard, an attention board for agent panes across Rex hosts (Mac: Brewfile; Linux: pinned, checksum-verified; `./dot rexboard`, `docs/rexboard.md`) |
+| `scripts/rex-status-board.py`, `scripts/setup-rex-status-board.sh` | Markdown status board of every Rex tab, rewritten every 15 minutes by a systemd user timer; no model calls (`./dot board`, `docs/rex-status-board.md`) |
 | `config/leaf/release.pins`, `scripts/setup-leaf.sh` | Leaf, a terminal document/diff reader with a Rex palette plugin (Mac + Linux: pinned, checksum-verified; `./dot leaf`, `docs/leaf.md`) |
 | `templates/leaf/leaf-review-tools.ts`, `scripts/setup-leaf-pi.sh` | Leaf's Pi review tools (interactive Pi in Rex/tmux/Herdr only) and skills (`./dot leaf pi`, `docs/leaf.md`) |
 | `config/hunk/config.toml` | Hunk diff-review TUI defaults (copied to `~/.config/hunk/`) |
@@ -429,6 +430,15 @@ See [`docs/pi-rex-status.md`](docs/pi-rex-status.md).
 your Rex hosts by what needs you. The Mac gets it from the `Brewfile`; Linux
 installs a pinned, checksum-verified release with `./dot rexboard --apply`.
 Run `rexboard`. See [`docs/rexboard.md`](docs/rexboard.md).
+
+## Status board
+
+`scripts/rex-status-board.py` writes a Markdown board of every Rex tab (state,
+note, model and context %, last activity) plus the open asks from each lane's
+`_asks.md`, every 15 minutes, with no model calls. Machines whose screens must
+not be read get a separate status-only board. Linux: `./dot board --apply`
+after writing `~/.config/rex-status-board/config.json`. See
+[`docs/rex-status-board.md`](docs/rex-status-board.md).
 
 ## Leaf
 

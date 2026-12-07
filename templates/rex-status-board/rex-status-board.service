@@ -1,0 +1,14 @@
+[Unit]
+Description=Write the Rex status boards (rex-status-board; no model calls)
+Documentation=file://%h/dotfiles/docs/rex-status-board.md
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/env python3 %h/.local/bin/rex-status-board
+Nice=10
+MemoryAccounting=yes
+MemoryHigh=128M
+MemoryMax=256M
+TasksMax=256
+TimeoutStartSec=5min
