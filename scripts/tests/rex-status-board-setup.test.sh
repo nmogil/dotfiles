@@ -17,6 +17,7 @@ echo "$*" >> "$STUB_LOG"
 case "$*" in
   "--user is-enabled rex-status-board.timer") [ -f "$STUB_ENABLED" ] && echo enabled || { echo not-found; exit 1; } ;;
   "--user enable --now rex-status-board.timer") touch "$STUB_ENABLED" ;;
+  "--user start rex-status-board.service") [ -z "${STUB_FAIL_START:-}" ] || exit 1 ;;
 esac
 STUB
 chmod +x "$T/bin/systemctl"
@@ -32,6 +33,15 @@ set +e; out="$(bash "$SETUP" --apply 2>&1)"; rc=$?; set -e
 [ ! -e "$HOME/.local/bin/rex-status-board" ] || fail "refused --apply still installed"
 
 mkdir -p "$XDG_CONFIG_HOME/rex-status-board"; echo '{}' > "$XDG_CONFIG_HOME/rex-status-board/config.json"
+set +e; out="$(bash "$SETUP" --apply 2>&1)"; rc=$?; set -e
+[ "$rc" -eq 1 ] && [[ "$out" == *"config check failed"* ]] || fail "--apply with an invalid config: want refusal, got $rc: $out"
+[ ! -e "$HOME/.local/bin/rex-status-board" ] || fail "invalid config still installed"
+cat > "$XDG_CONFIG_HOME/rex-status-board/config.json" <<JSON
+{"boards": {"main": {"path": "$T/board.md"}}, "hosts": [{"name": "here", "board": "main"}]}
+JSON
+# A failed first run must leave the timer off.
+STUB_FAIL_START=1 bash "$SETUP" --apply >/dev/null 2>&1 && fail "--apply passed with a failed first run"
+grep -qx -- "--user enable --now rex-status-board.timer" "$STUB_LOG" && fail "timer enabled after a failed first run"
 bash "$SETUP" --apply >/dev/null || fail "--apply failed"
 cmp -s "$ROOT/scripts/rex-status-board.py" "$HOME/.local/bin/rex-status-board" || fail "script not installed"
 [ -x "$HOME/.local/bin/rex-status-board" ] || fail "script not executable"

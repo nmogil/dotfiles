@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """rex-status-board: write Markdown status boards of every Rex tab across hosts.
 
-One run collects state from Rex (through `rexboard ls --direct` for the hosts
-rexboard knows, and Rex's own API for the others), reads the lanes' asks files
-and wait/blocked markers, and writes one board per configured board file. It
-makes no model calls. A systemd user timer runs it every 15 minutes (see
-docs/rex-status-board.md).
+One run reads each configured Rex server through Rex's API (the same program
+status rexboard shows), reads the lanes' asks files and wait/blocked markers,
+and writes one board per configured board file. It makes no model calls. A
+systemd user timer runs it every 15 minutes (see docs/rex-status-board.md).
 
-Config: JSON at ~/.config/rex-status-board/config.json, or --config PATH.
-Template: config/rex-status-board/config.example.json. Hosts, paths and board
-names live only in that local file.
+Config: JSON at $XDG_CONFIG_HOME/rex-status-board/config.json (default
+~/.config/...), or --config PATH. Template:
+config/rex-status-board/config.example.json. Hosts, paths and board names live
+only in that local file.
 
 States (one per tab):
   Blocked          Rex reports `error`, an open <id>.BLOCKED marker names the
@@ -25,8 +25,12 @@ States (one per tab):
   Handoff due is a flag on top of the state: context above
   `handoff_context_pct` (default 70).
 
-Status-only hosts (`"capture": false`) are never asked for screen content: the
-board shows their labels, the program in the pane and Rex's status only.
+Hosts on a status-only board are asked for nothing but session and tab labels,
+each block's program status and, for a block with no status, the name of its
+foreground program. Their screens, titles and status messages are never
+requested.
+
+Every rex call passes --autostart=false: a run never starts a Rex server.
 
 Exit codes: 0 ran (boards written or unchanged), 1 a board could not be
 written or the config is invalid, 2 bad usage, 3 another run holds the lock.
@@ -34,6 +38,7 @@ written or the config is invalid, 2 bad usage, 3 another run holds the lock.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import contextlib
 import dataclasses
 import datetime as dt
@@ -42,6 +47,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -50,9 +56,17 @@ from pathlib import Path
 from typing import Any, Iterable
 from zoneinfo import ZoneInfo
 
-DEFAULT_CONFIG = Path.home() / ".config/rex-status-board/config.json"
+
+def default_config_path() -> Path:
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / "rex-status-board" / "config.json"
+
+
 DEFAULT_STATE_DIR = Path.home() / ".local/state/board"
 LOG_MAX_BYTES = 1_000_000
+STATE_KEEP_DAYS = 7
+MARKER_READ_BYTES = 4096
+STATE_VERSION = 2   # bump when the screen hash changes, so old hashes aren't read as changes
 
 STATE_BLOCKED = "Blocked"
 STATE_WAITING = "Waiting on Noah"
@@ -63,7 +77,6 @@ STATE_OFFLINE = "offline"
 STATE_ORDER = {STATE_BLOCKED: 0, STATE_WAITING: 1, STATE_STALLED: 2, STATE_WORKING: 3, STATE_IDLE: 4}
 
 ASK_STATUSES = ("open", "answered", "defaulted", "dropped")
-ASK_COLUMNS = ("id", "ask", "from", "default", "deadline", "status")
 TASK_ID_RE = re.compile(r"^([0-9]{1,3}[a-z]?)\b", re.IGNORECASE)
 FOOTER_RULE_RE = re.compile(r"^\s?─{20,}\s*$")
 # Pi's footer: "anthropic claude-opus-5-5 · high │ ━━━━ 404k ● 40.4%/1.0M"
@@ -74,11 +87,12 @@ PI_FOOTER_RE = re.compile(
 EDITOR_TOP_RE = re.compile(r"^\s?▄{20,}\s*$")
 AGENT_PROGRAMS = ("pi", "claude", "codex", "opencode", "gemini", "amp", "aider")
 STARTUP_NOISE = ("Warning: MCP servers need attention", "Run /mcp to fix")
-BOX_CHARS = "│┌└┐┘├┤─━▄▀•●○◷✎➔"
+BOX_CHARS = "│┌└┐┘├┤─━▄▀•●○◌◷✎➔"
+SPINNER_START = ("○", "◌", "◷", "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 
 
 class BoardError(Exception):
-    """A problem that stops one board or the whole run."""
+    """A problem that stops one host, one board or the whole run."""
 
 
 # ---------------------------------------------------------------------------
@@ -87,11 +101,10 @@ class BoardError(Exception):
 
 @dataclasses.dataclass(frozen=True)
 class HostConfig:
-    name: str            # label shown in the Machine column
+    name: str            # label shown in the Machine column; unique
     board: str           # which board the host's rows go to
-    capture: bool        # may we read the tab's screen?
-    rexboard_host: str | None = None   # "local" or a `rex hosts` label
-    server: str | None = None          # Rex server address for the direct path
+    capture: bool        # may we read the tab's screen? Never on a status-only board.
+    server: str | None   # a `rex hosts` label or server address; None = this machine
 
 
 @dataclasses.dataclass(frozen=True)
@@ -102,7 +115,7 @@ class BoardConfig:
     status_only: bool
     asks: tuple[Path, ...]
     marker_dirs: tuple[Path, ...]
-    todoist_project: str | None
+    todoist: dict[str, Any] | None   # {"projects": [...]} or {"exclude_projects": [...]}
     see_also: tuple[str, ...]
 
 
@@ -114,13 +127,21 @@ class Config:
     stall_hours: float
     handoff_context_pct: float
     rex_bin: str
-    rexboard_bin: str
     todoist_bin: str
     timeout_s: float
+    host_budget_s: float
 
 
 def _expand(p: str) -> Path:
     return Path(os.path.expanduser(os.path.expandvars(p)))
+
+
+def _bool(value: Any, what: str, default: bool) -> bool:
+    if value is None:
+        return default
+    if not isinstance(value, bool):
+        raise BoardError(f"rex-status-board: {what} must be true or false, not {value!r}")
+    return value
 
 
 def load_config(path: Path) -> Config:
@@ -130,49 +151,73 @@ def load_config(path: Path) -> Config:
         raise BoardError(f"rex-status-board: config not found: {path} (copy config/rex-status-board/config.example.json)")
     except json.JSONDecodeError as e:
         raise BoardError(f"rex-status-board: config is not valid JSON: {path}: {e}")
+    if not isinstance(raw, dict):
+        raise BoardError("rex-status-board: config must be a JSON object")
     boards: dict[str, BoardConfig] = {}
+    paths: set[Path] = set()
     for name, b in (raw.get("boards") or {}).items():
-        if "path" not in b:
-            raise BoardError(f"rex-status-board: board {name!r} has no path")
+        if not isinstance(b, dict) or not isinstance(b.get("path"), str):
+            raise BoardError(f"rex-status-board: board {name!r} needs a path")
+        path_ = _expand(b["path"]).resolve()
+        if path_ in paths:
+            raise BoardError(f"rex-status-board: two boards write {path_}")
+        paths.add(path_)
+        todoist = b.get("todoist")
+        if todoist is not None and not isinstance(todoist, dict):
+            raise BoardError(f"rex-status-board: board {name!r}: todoist must be an object")
         boards[name] = BoardConfig(
             name=name,
-            path=_expand(b["path"]),
-            title=b.get("title") or "Status board",
-            status_only=bool(b.get("status_only", False)),
+            path=path_,
+            title=str(b.get("title") or "Status board"),
+            status_only=_bool(b.get("status_only"), f"board {name!r} status_only", False),
             asks=tuple(_expand(p) for p in b.get("asks", [])),
             marker_dirs=tuple(_expand(p) for p in b.get("marker_dirs", [])),
-            todoist_project=(b.get("todoist") or {}).get("project"),
-            see_also=tuple(b.get("see_also", [])),
+            todoist=todoist or None,
+            see_also=tuple(str(s) for s in b.get("see_also", [])),
         )
     if not boards:
         raise BoardError("rex-status-board: config has no boards")
-    hosts = []
+    hosts: list[HostConfig] = []
+    names: set[str] = set()
+    servers: dict[str | None, str] = {}
     for h in raw.get("hosts") or []:
+        name = h.get("name")
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", name):
+            raise BoardError(f"rex-status-board: host name {name!r} must be letters, digits, '.', '_' or '-'")
+        if name in names:
+            raise BoardError(f"rex-status-board: host name {name!r} is used twice")
+        names.add(name)
         if h.get("board") not in boards:
-            raise BoardError(f"rex-status-board: host {h.get('name')!r} names unknown board {h.get('board')!r}")
-        if not (h.get("rexboard_host") or h.get("server")):
-            raise BoardError(f"rex-status-board: host {h.get('name')!r} needs rexboard_host or server")
+            raise BoardError(f"rex-status-board: host {name!r} names unknown board {h.get('board')!r}")
+        # "server": a rex hosts label or address. "rexboard_host" is the older key:
+        # "local" means this machine.
+        server = h.get("server", h.get("rexboard_host"))
+        if server in (None, "", "local"):
+            server = None
+        elif not isinstance(server, str):
+            raise BoardError(f"rex-status-board: host {name!r}: server must be a string")
+        if server in servers:
+            raise BoardError(f"rex-status-board: hosts {servers[server]!r} and {name!r} are the same Rex server")
+        servers[server] = name
         status_only = boards[h["board"]].status_only
-        hosts.append(HostConfig(
-            name=h["name"],
-            board=h["board"],
-            # A status-only board never captures, whatever the host says.
-            capture=bool(h.get("capture", False)) and not status_only,
-            rexboard_host=h.get("rexboard_host"),
-            server=h.get("server"),
-        ))
+        capture = _bool(h.get("capture"), f"host {name!r} capture", False)
+        hosts.append(HostConfig(name=name, board=h["board"], capture=capture and not status_only, server=server))
     if not hosts:
         raise BoardError("rex-status-board: config has no hosts")
+    try:
+        tz = ZoneInfo(raw.get("timezone", "America/New_York"))
+    except Exception:
+        raise BoardError(f"rex-status-board: unknown timezone {raw.get('timezone')!r}")
     return Config(
         hosts=tuple(hosts),
         boards=boards,
-        timezone=ZoneInfo(raw.get("timezone", "America/New_York")),
+        timezone=tz,
         stall_hours=float(raw.get("stall_hours", 2)),
         handoff_context_pct=float(raw.get("handoff_context_pct", 70)),
-        rex_bin=raw.get("rex_bin", "rex"),
-        rexboard_bin=raw.get("rexboard_bin", "rexboard"),
-        todoist_bin=raw.get("todoist_bin", "todoist"),
-        timeout_s=float(raw.get("timeout_s", 20)),
+        rex_bin=str(raw.get("rex_bin", "rex")),
+        todoist_bin=str(raw.get("todoist_bin", "todoist")),
+        timeout_s=float(raw.get("timeout_s", 15)),
+        host_budget_s=float(raw.get("host_budget_s", 120)),
     )
 
 
@@ -193,7 +238,7 @@ def run_cmd(argv: list[str], timeout: float) -> CmdResult:
     except FileNotFoundError:
         return CmdResult(False, "", f"{argv[0]}: not found")
     except subprocess.TimeoutExpired:
-        return CmdResult(False, "", f"{argv[0]}: timed out after {timeout:.0f}s")
+        return CmdResult(False, "", f"{Path(argv[0]).name}: timed out after {timeout:.0f}s")
     return CmdResult(p.returncode == 0, p.stdout, p.stderr.strip())
 
 
@@ -203,23 +248,25 @@ def short_error(err: str) -> str:
 
 
 class Rex:
-    """Rex CLI calls for one server. Never autostarts a server."""
+    """Read-only Rex API calls for one server. Never starts a server."""
 
-    def __init__(self, cfg: Config, server: str | None):
+    def __init__(self, cfg: Config, server: str | None, deadline: float):
         self.cfg = cfg
         self.server = server
-
-    def _base(self) -> list[str]:
-        argv = [self.cfg.rex_bin, "--autostart=false", f"--timeout={int(self.cfg.timeout_s)}s"]
-        if self.server:
-            argv += ["-S", self.server]
-        return argv
+        self.deadline = deadline   # time.monotonic() after which calls stop
 
     def call(self, method: str, params: dict[str, Any] | None = None) -> Any:
-        argv = self._base() + ["api", "call", method]
+        left = self.deadline - time.monotonic()
+        if left <= 1:
+            raise BoardError("time budget used up")
+        timeout = min(self.cfg.timeout_s, left)
+        argv = [self.cfg.rex_bin, "--autostart=false", f"--timeout={max(1, int(timeout))}s"]
+        if self.server:
+            argv += ["-S", self.server]
+        argv += ["api", "call", method]
         if params is not None:
             argv.append(json.dumps(params))
-        r = run_cmd(argv, self.cfg.timeout_s + 5)
+        r = run_cmd(argv, timeout + 5)
         if not r.ok:
             raise BoardError(short_error(r.err))
         try:
@@ -233,21 +280,6 @@ class Rex:
             params["args"] = args
         return self.call("block.method", params)
 
-    def reachable(self) -> str | None:
-        """None when the server answers, else a short reason."""
-        try:
-            self.call("server.version")
-            return None
-        except BoardError as e:
-            return str(e)
-
-    def live_screen(self, session_id: str, block_id: str) -> str:
-        reply = self.block(session_id, block_id, "format", {
-            "format": "text", "trim": True,
-            "area": {"from": {"tag": "active", "x": 0, "y": 0}},
-        })
-        return reply.get("content") or ""
-
 
 # ---------------------------------------------------------------------------
 # Tab rows
@@ -256,7 +288,6 @@ class Rex:
 @dataclasses.dataclass
 class Tab:
     machine: str
-    host_key: str        # host part of the row key
     session: str
     session_id: str
     tab: str
@@ -269,7 +300,6 @@ class Tab:
     rex_kind: str | None = None
     children_working: int = 0
     status_at: dt.datetime | None = None
-    status_at_estimated: bool = True
     # Screen-derived (capture hosts only)
     model: str | None = None
     effort: str | None = None
@@ -287,7 +317,7 @@ class Tab:
 
     @property
     def key(self) -> str:
-        return f"{self.host_key}/{self.block_id}"
+        return f"{self.machine}/{self.block_id}"
 
     @property
     def where(self) -> str:
@@ -297,12 +327,18 @@ class Tab:
         return label
 
 
-def parse_time(s: str | None) -> dt.datetime | None:
-    if not s:
+@dataclasses.dataclass
+class HostResult:
+    host: HostConfig
+    tabs: list[Tab]
+    offline: str | None = None          # unreachable: the reason
+    gaps: list[str] = dataclasses.field(default_factory=list)   # parts that couldn't be read
+
+
+def parse_time(s: Any) -> dt.datetime | None:
+    if not isinstance(s, str):
         return None
-    s = s.strip()
-    # Python 3.10 fromisoformat can't take "Z" or nanoseconds.
-    m = re.match(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?(Z|[+-]\d\d:\d\d)?$", s)
+    m = re.match(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?(Z|[+-]\d\d:\d\d)?$", s.strip())
     if not m:
         return None
     base, frac, tz = m.groups()
@@ -314,146 +350,105 @@ def parse_time(s: str | None) -> dt.datetime | None:
         return None
 
 
-def collect_rexboard(cfg: Config, hosts: list[HostConfig], log: list[str]) -> tuple[list[Tab], dict[str, str]]:
-    """Rows for hosts rexboard knows, from one `rexboard ls --direct` snapshot.
+def apply_status_records(t: Tab, records: list[dict[str, Any]]) -> None:
+    """Rex program_status records -> state, kind, program, time.
 
-    Returns (tabs, offline reasons by machine name)."""
-    tabs: list[Tab] = []
-    offline: dict[str, str] = {}
-    live: list[HostConfig] = []
-    for h in hosts:
-        server = None if h.rexboard_host == "local" else h.rexboard_host
-        reason = Rex(cfg, server).reachable()
-        if reason:
-            offline[h.name] = reason
-        else:
-            live.append(h)
-    if not live:
-        return tabs, offline
-    # Ask for each live host separately when any host is down, so rexboard
-    # never tries an unreachable host (or, for `local`, starts a server).
-    if len(live) == len(hosts) and len(hosts) > 1:
-        calls = [None]
-    else:
-        calls = [h.rexboard_host for h in live]
-    by_rb_host = {h.rexboard_host: h for h in live}
-    for rb_host in calls:
-        argv = [cfg.rexboard_bin, "ls", "--direct", "--json", "--all"]
-        if rb_host:
-            argv += ["--host", rb_host]
-        r = run_cmd(argv, cfg.timeout_s * 3)
-        if not r.ok:
-            for h in live if rb_host is None else [by_rb_host[rb_host]]:
-                offline[h.name] = f"rexboard: {short_error(r.err)}"
-            continue
-        try:
-            rows = json.loads(r.out)
-        except json.JSONDecodeError:
-            log.append("rexboard ls: reply was not JSON")
-            continue
-        for row in rows:
-            h = by_rb_host.get(row.get("host"))
-            if not h:
-                continue  # a `rex hosts` entry not on any board
-            tabs.append(tab_from_rexboard(h, row))
-    number_panes(tabs)
-    return tabs, offline
+    The root record (no id) is the program's own state. A child record counts
+    as blocked or working only if it is at least as new as the root, so a
+    leftover child can't override what the program reports now."""
+    if not records:
+        return
+    root = next((r for r in records if not r.get("id")), None) or records[0]
+    root_at = parse_time(root.get("updated_at"))
+    children = [r for r in records if r is not root and r.get("id")]
+
+    def current(r: dict[str, Any]) -> bool:
+        at = parse_time(r.get("updated_at"))
+        return root_at is None or (at is not None and at >= root_at)
+
+    blocked_child = next((r for r in children if r.get("state") == "blocked" and current(r)), None)
+    chosen = root if root.get("state") in ("blocked", "error") or not blocked_child else blocked_child
+    t.rex_state = str(chosen.get("state") or "unknown")
+    t.rex_kind = chosen.get("kind") if chosen.get("state") == "blocked" else None
+    t.program = str(root.get("effective_app") or root.get("app") or t.program or "")
+    t.children_working = sum(1 for r in children if r.get("state") == "working" and current(r))
+    times = [x for x in (parse_time(r.get("updated_at")) for r in records) if x]
+    if times:
+        t.status_at = max(times)
 
 
-def tab_from_rexboard(h: HostConfig, row: dict[str, Any]) -> Tab:
-    children = row.get("children") or {}
-    estimated = bool(row.get("since_estimated", True))
-    usage = row.get("usage") or {}
-    t = Tab(
-        machine=h.name,
-        host_key=h.name,
-        session=row.get("session") or "?",
-        session_id=row.get("session_id") or "",
-        tab=row.get("tab") or "?",
-        window_id=row.get("window_id") or "",
-        block_id=row.get("block_id") or "",
-        program=row.get("harness") or row.get("process") or "",
-        rex_state=row.get("state") or "unknown",
-        rex_kind=row.get("kind"),
-        children_working=int(children.get("working", 0) or 0),
-        # updated_at is Rex's own time for the status record; since is rexboard's
-        # view of the last state change, which it estimates for rows it just met.
-        status_at=parse_time(row.get("updated_at")) or (None if estimated else parse_time(row.get("since"))),
-        status_at_estimated=estimated and not row.get("updated_at"),
-    )
-    if isinstance(usage, dict):
-        t.model = usage.get("model") or None
-        ctx = usage.get("context_pct", usage.get("ctx"))
-        if isinstance(ctx, (int, float)):
-            t.context_pct = float(ctx)
-    return t
+def number_panes(tabs: list[Tab]) -> None:
+    by_window: dict[str, list[Tab]] = {}
+    for t in tabs:
+        by_window.setdefault(t.window_id, []).append(t)
+    for group in by_window.values():
+        for i, t in enumerate(group, 1):
+            t.pane_index, t.panes_in_tab = i, len(group)
 
 
-def collect_direct(cfg: Config, h: HostConfig, log: list[str]) -> tuple[list[Tab], str | None]:
-    """Rows for a host rexboard doesn't watch, from Rex's API on that server."""
-    rex = Rex(cfg, h.server)
-    reason = rex.reachable()
-    if reason:
-        return [], reason
-    tabs: list[Tab] = []
+def collect_host(cfg: Config, h: HostConfig) -> HostResult:
+    """Every tab on one Rex server, through read-only API calls.
+
+    Calls made: server.version, session.list, session.view, and per block
+    program_status. A block with no status gets `process` (only its foreground
+    program's name is kept). Capture hosts also get `format` of the live
+    screen. Nothing else."""
+    rex = Rex(cfg, h.server, time.monotonic() + cfg.host_budget_s)
+    res = HostResult(h, [])
     try:
+        try:
+            rex.call("server.version")
+        except BoardError:
+            time.sleep(2)   # one retry: a dropped connection or a busy machine
+            rex.call("server.version")
         sessions = rex.call("session.list").get("sessions", [])
     except BoardError as e:
-        return [], str(e)
+        res.offline = str(e)
+        return res
     for s in sessions:
-        sid, slabel = s.get("session_id"), s.get("label") or "?"
+        sid, slabel = s.get("session_id"), str(s.get("label") or "?")
         try:
             view = rex.call("session.view", {"session_id": sid})
         except BoardError as e:
-            log.append(f"{h.name}: session.view {slabel}: {e}")
+            res.gaps.append(f"session {slabel}: {e}")
             continue
         for w in view.get("windows", []):
             for layer in w.get("layers", []):
                 for b in layer.get("blocks", []):
-                    t = Tab(machine=h.name, host_key=h.name, session=slabel, session_id=sid,
-                            tab=w.get("label") or "?", window_id=w.get("window_id") or "",
-                            block_id=b.get("block_id") or "")
-                    try:
-                        records = rex.block(sid, t.block_id, "program_status").get("records", [])
-                    except BoardError:
-                        records = []  # not a terminal block, or it has none
-                    apply_status_records(t, records)
-                    if not t.program:
-                        try:
-                            fg = (rex.block(sid, t.block_id, "process").get("foreground") or {})
-                            t.program = fg.get("argv0") or fg.get("name") or ""
-                        except BoardError:
-                            pass
-                    tabs.append(t)
-    number_panes(tabs)
-    return tabs, None
+                    t = Tab(machine=h.name, session=slabel, session_id=sid, tab=str(w.get("label") or "?"),
+                            window_id=str(w.get("window_id") or ""), block_id=str(b.get("block_id") or ""))
+                    res.tabs.append(t)
+                    read_block(rex, h, t, res)
+    number_panes(res.tabs)
+    return res
 
 
-def apply_status_records(t: Tab, records: list[dict[str, Any]]) -> None:
-    """Rex program_status records -> state, kind, program, time. Same reading as rexboard."""
-    if not records:
-        return
-    root = next((r for r in records if not r.get("id")), records[0])
-    blocked = next((r for r in records if r.get("state") == "blocked"), None)
-    chosen = blocked or root
-    t.rex_state = chosen.get("state") or "unknown"
-    t.rex_kind = chosen.get("kind")
-    t.program = root.get("effective_app") or root.get("app") or t.program
-    t.children_working = sum(1 for r in records if r.get("id") and r.get("state") == "working")
-    times = [parse_time(r.get("updated_at")) for r in records]
-    times = [x for x in times if x]
-    if times:
-        t.status_at = max(times)
-        t.status_at_estimated = False
+def read_block(rex: Rex, h: HostConfig, t: Tab, res: HostResult) -> None:
+    try:
+        records = rex.block(t.session_id, t.block_id, "program_status").get("records", [])
+    except BoardError as e:
+        if "budget" in str(e):
+            res.gaps.append(f"{t.where}: {e}")
+            return
+        records = []   # a block that isn't a terminal has no status
+    apply_status_records(t, records)
+    if not t.program:
+        with contextlib.suppress(BoardError):
+            fg = rex.block(t.session_id, t.block_id, "process").get("foreground") or {}
+            t.program = str(fg.get("name") or "").lstrip("-")
+    if h.capture:
+        try:
+            screen = rex.block(t.session_id, t.block_id, "format", {
+                "format": "text", "trim": True, "area": {"from": {"tag": "active", "x": 0, "y": 0}},
+            }).get("content") or ""
+            read_screen(t, screen)
+        except BoardError as e:
+            t.screen_error = str(e)
 
 
-def number_panes(tabs: list[Tab]) -> None:
-    by_window: dict[tuple[str, str], list[Tab]] = {}
-    for t in tabs:
-        by_window.setdefault((t.host_key, t.window_id), []).append(t)
-    for group in by_window.values():
-        for i, t in enumerate(group, 1):
-            t.pane_index, t.panes_in_tab = i, len(group)
+def collect_all(cfg: Config) -> list[HostResult]:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(cfg.hosts))) as pool:
+        return list(pool.map(lambda h: collect_host(cfg, h), cfg.hosts))
 
 
 # ---------------------------------------------------------------------------
@@ -489,11 +484,12 @@ def read_screen(t: Tab, screen: str) -> None:
     while end > 0 and (FOOTER_RULE_RE.match(lines[end - 1]) or PI_FOOTER_RE.match(lines[end - 1])):
         end -= 1
     body = lines[:end]
-    t.screen_hash = hashlib.sha256("\n".join(l.rstrip() for l in body).encode()).hexdigest()[:16]
-    is_agent = t.model is not None or t.program.lower() in AGENT_PROGRAMS
-    if not is_agent:
+    # The change hash skips spinner and timer lines and ignores digits, so a
+    # ticking clock or token count isn't activity.
+    stable = [re.sub(r"\d+", "0", l.rstrip()) for l in body if not l.strip().lstrip("│ ").startswith(SPINNER_START)]
+    t.screen_hash = hashlib.sha256("\n".join(stable).encode()).hexdigest()[:16]
+    if not (t.model is not None or t.program.lower() in AGENT_PROGRAMS):
         return  # a shell or another program: its screen is not a message
-    # The last paragraph of plain text: skip tool boxes, spinners and blanks.
     para: list[str] = []
     for raw in reversed(body):
         s = raw.strip()
@@ -501,7 +497,7 @@ def read_screen(t: Tab, screen: str) -> None:
             if para:
                 break
             continue
-        if s[0] in "│┌└├─━▄▀" or s.startswith(("○ ", "◷", "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")):
+        if s[0] in "│┌└├─━▄▀" or s.startswith(SPINNER_START):
             if para:
                 break
             continue
@@ -514,20 +510,6 @@ def read_screen(t: Tab, screen: str) -> None:
         t.last_line = text
         t.ends_on_question = text.rstrip(" *_`)\"'”").endswith("?")
         t.says_blocked = bool(re.match(r"^\W*BLOCKED\b", para[0]))
-
-
-def capture_tabs(cfg: Config, h: HostConfig, tabs: list[Tab]) -> None:
-    if not h.capture:
-        return
-    server = h.server if h.server else (None if h.rexboard_host == "local" else h.rexboard_host)
-    rex = Rex(cfg, server)
-    for t in tabs:
-        if not t.session_id or not t.block_id:
-            continue
-        try:
-            read_screen(t, rex.live_screen(t.session_id, t.block_id))
-        except BoardError as e:
-            t.screen_error = str(e)
 
 
 # ---------------------------------------------------------------------------
@@ -594,35 +576,51 @@ def parse_deadline(s: str, tz: ZoneInfo, today: dt.date | None = None) -> dt.dat
         else:
             h, mi = int(hour), int(minute or 0)
             if ampm:
+                if not 1 <= h <= 12:
+                    return None
                 h = h % 12 + (12 if ampm.lower() == "pm" else 0)
         return dt.datetime(date.year, date.month, date.day, h, mi, tzinfo=tz).astimezone(dt.timezone.utc)
     except ValueError:
         return None
 
 
+def is_separator(cells: list[str]) -> bool:
+    return bool(cells) and all(re.fullmatch(r":?-{2,}:?", c) for c in cells)
+
+
 def read_asks(path: Path, tz: ZoneInfo, log: list[str]) -> list[Ask]:
     """Rows of every asks table: | id | ask | from | default if no answer | deadline | status |
 
-    A row whose status doesn't start with open/answered/defaulted/dropped is
-    kept as open and flagged, so a file that is half converted still shows."""
+    A table starts at a header row with id, ask and status followed by a
+    separator row, and ends at the first line that isn't a table row. A row
+    whose status doesn't start with open/answered/defaulted/dropped is kept as
+    open and flagged, so a file that is half converted still shows."""
     lane = path.parent.name
     try:
-        text = path.read_text()
+        lines = path.read_text(errors="replace").splitlines()
     except FileNotFoundError:
+        return []
+    except OSError as e:
+        log.append(f"{path}: {e}")
         return []
     asks: list[Ask] = []
     header: list[str] | None = None
-    for n, line in enumerate(text.splitlines(), 1):
+    pending: list[str] | None = None   # a header row waiting for its separator
+    for n, line in enumerate(lines, 1):
         if not line.lstrip().startswith("|"):
-            header = None if not line.strip() else header
+            header = pending = None
             continue
         cells = split_row(line)
+        if pending is not None:
+            header, pending = (pending, None) if is_separator(cells) else (None, None)
+            continue
         if header is None:
             names = [(c.lower().split() or [""])[0] for c in cells]
             if {"id", "ask", "status"} <= set(names):
-                header = names
+                pending = names
             continue
-        if all(re.fullmatch(r":?-{2,}:?", c) for c in cells if c):
+        if is_separator(cells):
+            header = None   # a second separator means a new table glued on; stop
             continue
         row = dict(zip(header, cells + [""] * (len(header) - len(cells))))
         if not row.get("id"):
@@ -636,7 +634,6 @@ def read_asks(path: Path, tz: ZoneInfo, log: list[str]) -> list[Ask]:
         a.deadline_at = parse_deadline(a.deadline, tz)
         if not in_format:
             log.append(f"{path.name}:{n}: {a.id}: status {status_text!r} does not start with {'/'.join(ASK_STATUSES)}; shown as open")
-            a.in_format = False
         if a.deadline_at is None and a.deadline.strip().lower() not in NO_DEADLINE:
             log.append(f"{path.name}:{n}: {a.id}: deadline {a.deadline!r} is not a date")
             a.in_format = False
@@ -644,13 +641,20 @@ def read_asks(path: Path, tz: ZoneInfo, log: list[str]) -> list[Ask]:
     return asks
 
 
-def norm_where(s: str) -> str:
-    """"mac:lane-b › Build PM (P-3)" -> "lane-b › build pm"."""
-    s = s.lower().replace("`", "")
+def parse_from(s: str) -> tuple[str | None, str]:
+    """"mac:lane-b › Build PM (P-3)" -> ("mac", "lane-b › build pm")."""
+    s = s.strip().replace("`", "")
     s = re.sub(r"\s*\([^)]*\)\s*$", "", s)            # trailing "(note)"
-    s = re.sub(r"\s*(?:->|→|>)\s*", " › ", s)
-    s = re.sub(r"^[a-z0-9.-]+:", "", s)                # optional "machine:" prefix
-    return re.sub(r"\s+", " ", s).strip()
+    machine = None
+    m = re.match(r"^([A-Za-z0-9._-]+):\s*(.*)$", s)
+    if m:
+        machine, s = m.group(1).lower(), m.group(2)
+    s = re.sub(r"\s*(?:->|→|>|›)\s*", " › ", s.lower())
+    return machine, re.sub(r"\s+", " ", s).strip()
+
+
+def norm_where(s: str) -> str:
+    return parse_from(s)[1]
 
 
 # ---------------------------------------------------------------------------
@@ -680,8 +684,19 @@ def walk_dirs(root: Path, depth: int) -> list[Path]:
     return found
 
 
+def first_line_of(p: Path) -> str:
+    try:
+        with open(p, "rb") as f:
+            head = f.read(MARKER_READ_BYTES).decode("utf-8", "replace")
+    except OSError:
+        return ""
+    return next((l.strip() for l in head.splitlines() if l.strip()), "")[:160]
+
+
 def scan_markers(dirs: Iterable[Path]) -> tuple[list[Marker], set[str], dict[str, float]]:
-    """Open markers, ids with an open task, and the newest change time per task id."""
+    """Open markers, ids with an open task, and the newest change time per task id.
+
+    Only regular files count; a file that vanishes mid-scan is skipped."""
     markers: list[Marker] = []
     open_tasks: set[str] = set()
     task_mtime: dict[str, float] = {}
@@ -689,34 +704,28 @@ def scan_markers(dirs: Iterable[Path]) -> tuple[list[Marker], set[str], dict[str
         if not root.is_dir():
             continue
         for d in walk_dirs(root, depth=2):
-            try:
-                names = os.listdir(d)
-            except OSError:
-                continue
-            files = {n: d / n for n in names}
-            done = {n[:-5].lower(): files[n].stat().st_mtime for n in names if n.endswith(".DONE")}
-            for n, p in files.items():
+            files: dict[str, os.stat_result] = {}
+            with contextlib.suppress(OSError):
+                for e in os.scandir(d):
+                    with contextlib.suppress(OSError):
+                        st = e.stat(follow_symlinks=False)
+                        if stat.S_ISREG(st.st_mode):
+                            files[e.name] = st
+            done = {n[:-5].lower(): st.st_mtime for n, st in files.items() if n.endswith(".DONE")}
+            for n, st in files.items():
                 m = re.match(r"^(.+)\.(WAITING|BLOCKED)$", n)
                 if m:
                     mid = m.group(1).lower()
-                    st = p.stat()
-                    if mid in done and done[mid] >= st.st_mtime:
-                        continue
-                    try:
-                        first = next((l.strip() for l in p.read_text(errors="replace").splitlines() if l.strip()), "")
-                    except OSError:
-                        first = ""
-                    markers.append(Marker(mid, m.group(2), p, first[:160],
-                                          dt.datetime.fromtimestamp(st.st_mtime, dt.timezone.utc)))
+                    if not (mid in done and done[mid] >= st.st_mtime):
+                        markers.append(Marker(mid, m.group(2), d / n, first_line_of(d / n),
+                                              dt.datetime.fromtimestamp(st.st_mtime, dt.timezone.utc)))
                 m = re.match(r"^([0-9]{1,3}[a-z]?)-.*-TASK\.md$", n, re.IGNORECASE)
                 if m and m.group(1).lower() not in done:
                     open_tasks.add(m.group(1).lower())
-            for n, p in files.items():
                 m = TASK_ID_RE.match(n)
-                if m and (n.lower().startswith(m.group(1).lower() + "-") or n.lower().startswith(m.group(1).lower() + ".")):
+                if m and n[len(m.group(1)):len(m.group(1)) + 1] in ("-", "."):
                     tid = m.group(1).lower()
-                    with contextlib.suppress(OSError):
-                        task_mtime[tid] = max(task_mtime.get(tid, 0.0), p.stat().st_mtime)
+                    task_mtime[tid] = max(task_mtime.get(tid, 0.0), st.st_mtime)
     return markers, open_tasks, task_mtime
 
 
@@ -729,10 +738,14 @@ def tab_task_id(t: Tab) -> str | None:
 # State
 
 
+def ask_matches(a: Ask, t: Tab, default_machine: str) -> bool:
+    machine, where = parse_from(a.from_)
+    return (machine or default_machine) == t.machine.lower() and where == norm_where(f"{t.session} › {t.tab}")
+
+
 def classify(t: Tab, cfg: Config, now: dt.datetime, asks: list[Ask], markers: list[Marker],
-             open_tasks: set[str], task_mtime: dict[str, float]) -> None:
-    where = norm_where(f"{t.session} › {t.tab}")
-    my_asks = [a for a in asks if a.status == "open" and norm_where(a.from_) in (where, norm_where(t.session + " › " + t.tab.split(" ")[0]))]
+             open_tasks: set[str], task_mtime: dict[str, float], default_machine: str = "") -> None:
+    my_asks = [a for a in asks if a.status == "open" and ask_matches(a, t, default_machine or t.machine.lower())]
     tid = tab_task_id(t)
     my_markers = [m for m in markers if tid and m.id == tid]
     t.handoff_due = t.context_pct is not None and t.context_pct > cfg.handoff_context_pct
@@ -788,20 +801,23 @@ def fmt_duration(d: dt.timedelta | None) -> str:
 def update_activity(tabs: list[Tab], prev: dict[str, Any], now: dt.datetime) -> dict[str, Any]:
     """Last activity = the later of Rex's last status change and the last time the screen changed.
 
-    Remembers each tab's screen hash between runs in the state file."""
-    seen: dict[str, Any] = {}
+    Remembers each tab's screen hash between runs. Entries for tabs not seen
+    this run (a host offline, a tab closed) are kept for STATE_KEEP_DAYS."""
+    keep_after = now - dt.timedelta(days=STATE_KEEP_DAYS)
+    seen: dict[str, Any] = {k: v for k, v in prev.items()
+                            if isinstance(v, dict) and (parse_time(v.get("last_seen")) or now) >= keep_after}
     for t in tabs:
         p = prev.get(t.key) or {}
         changed_at = parse_time(p.get("screen_changed_at"))
-        if t.screen_hash:
-            if p.get("screen_hash") != t.screen_hash or changed_at is None:
-                # First sight: don't claim a change we didn't see; fall back to Rex's time.
-                changed_at = now if p.get("screen_hash") else t.status_at
+        if t.screen_hash and p.get("screen_hash") != t.screen_hash:
+            # First sight: don't claim a change we didn't see; Rex's time stands in.
+            changed_at = now if p.get("screen_hash") else t.status_at
         candidates = [x for x in (t.status_at, changed_at) if x]
         t.last_activity = max(candidates) if candidates else None
         seen[t.key] = {
             "screen_hash": t.screen_hash or p.get("screen_hash"),
-            "screen_changed_at": changed_at.isoformat() if changed_at else p.get("screen_changed_at"),
+            "screen_changed_at": changed_at.isoformat() if changed_at else None,
+            "last_seen": now.isoformat(),
         }
     return seen
 
@@ -809,21 +825,32 @@ def update_activity(tabs: list[Tab], prev: dict[str, Any], now: dt.datetime) -> 
 # ---------------------------------------------------------------------------
 # Todoist (read-only)
 
+TodoistGroups = list[tuple[str, list[dict[str, Any]]]]
 
-def todoist_inbox(cfg: Config, project: str, log: list[str]) -> list[dict[str, Any]] | str:
+
+def todoist_open_tasks(cfg: Config, spec: dict[str, Any]) -> TodoistGroups | str:
+    """Open tasks grouped by project, read-only (`todoist projects` and `todoist list` only).
+
+    spec: {"projects": [names]} to list only those, or {"exclude_projects": [names]}
+    to list every other project ({"project": name} works too)."""
     r = run_cmd([cfg.todoist_bin, "projects"], cfg.timeout_s)
     if not r.ok:
         return f"Todoist unavailable ({short_error(r.err)})"
     try:
         projects = json.loads(r.out)
         projects = projects.get("results", projects) if isinstance(projects, dict) else projects
-        pid = next(p["id"] for p in projects if p.get("name") == project)
-    except (json.JSONDecodeError, StopIteration, KeyError, TypeError):
-        return f"Todoist project {project!r} not found"
+        names = {p["id"]: p["name"] for p in projects}
+    except (json.JSONDecodeError, KeyError, TypeError, AttributeError):
+        return "Todoist projects reply was not understood"
+    include = spec.get("projects") or ([spec["project"]] if spec.get("project") else None)
+    exclude = set(spec.get("exclude_projects") or [])
+    wanted = [pid for pid, n in names.items() if (n in include if include else n not in exclude)]
     tasks: list[dict[str, Any]] = []
     cursor = None
-    for _ in range(10):
-        argv = [cfg.todoist_bin, "list", "--project-id", str(pid), "--limit", "200"]
+    for _ in range(20):
+        argv = [cfg.todoist_bin, "list", "--limit", "200"]
+        if include and len(wanted) == 1:
+            argv += ["--project-id", str(wanted[0])]
         if cursor:
             argv += ["--cursor", cursor]
         r = run_cmd(argv, cfg.timeout_s)
@@ -834,12 +861,17 @@ def todoist_inbox(cfg: Config, project: str, log: list[str]) -> list[dict[str, A
         except json.JSONDecodeError:
             return "Todoist reply was not JSON"
         items = page.get("results", []) if isinstance(page, dict) else page
-        tasks += [t for t in items if not t.get("checked") and not t.get("is_deleted")]
+        tasks += [x for x in items if not x.get("checked") and not x.get("is_deleted")]
         cursor = page.get("next_cursor") if isinstance(page, dict) else None
         if not cursor:
             break
-    tasks.sort(key=lambda t: (t.get("child_order", 0), t.get("added_at") or ""))
-    return tasks
+    groups: TodoistGroups = []
+    for pid in wanted:
+        mine = [x for x in tasks if x.get("project_id") == pid]
+        mine.sort(key=lambda x: (x.get("child_order", 0), x.get("added_at") or ""))
+        if mine:
+            groups.append((names[pid], mine))
+    return groups
 
 
 # ---------------------------------------------------------------------------
@@ -860,7 +892,7 @@ def fmt_et(d: dt.datetime | None, tz: ZoneInfo) -> str:
     return f"{x:%b} {x.day} {x.hour % 12 or 12}:{x:%M} {'AM' if x.hour < 12 else 'PM'}"
 
 
-def agent_cell(t: Tab, cfg: Config) -> str:
+def agent_cell(t: Tab) -> str:
     parts = []
     name = t.model or (t.program if t.program and t.program != "unknown" else "")
     if name:
@@ -875,24 +907,41 @@ def state_cell(t: Tab) -> str:
     return s + (" · Handoff due" if t.handoff_due else "")
 
 
-def render_main(cfg: Config, board: BoardConfig, tabs: list[Tab], offline: dict[str, str],
-                hosts: list[HostConfig], asks: list[Ask], orphan_markers: list[Marker],
-                todoist: list[dict[str, Any]] | str | None, now: dt.datetime) -> str:
+def machine_summary(results: list[HostResult]) -> str:
+    parts = []
+    for r in results:
+        if r.offline:
+            parts.append(f"{r.host.name} offline")
+        else:
+            n = len(r.tabs)
+            parts.append(f"{r.host.name} {n} tab{'s' if n != 1 else ''}" + (" (partial)" if r.gaps else ""))
+    return " · ".join(parts)
+
+
+def host_problem_rows(results: list[HostResult], columns: int) -> list[str]:
+    rows = []
+    blanks = " — |" * (columns - 4)
+    for r in results:
+        if r.offline:
+            rows.append(f"| {cell(r.host.name)} | — | {STATE_OFFLINE} | {cell(r.offline)} |{blanks}")
+        for g in r.gaps:
+            rows.append(f"| {cell(r.host.name)} | — | not read | {cell(g)} |{blanks}")
+    return rows
+
+
+def render_main(cfg: Config, board: BoardConfig, results: list[HostResult], asks: list[Ask],
+                orphan_markers: list[Marker], todoist: TodoistGroups | str | None, now: dt.datetime) -> str:
     tz = cfg.timezone
+    tabs = [t for r in results for t in r.tabs]
     out = [f"# {board.title}", ""]
     counts: dict[str, int] = {}
     for t in tabs:
         counts[t.state] = counts.get(t.state, 0) + 1
     handoffs = sum(1 for t in tabs if t.handoff_due)
-    machines = []
-    for h in hosts:
-        n = sum(1 for t in tabs if t.machine == h.name)
-        machines.append(f"{h.name} offline" if h.name in offline else f"{h.name} {n} tab{'s' if n != 1 else ''}")
-    out.append(f"Updated {fmt_et(now, tz)} ET · {' · '.join(machines)}")
+    out.append(f"Updated {fmt_et(now, tz)} ET · {machine_summary(results)}")
     summary = [f"{counts.get(s, 0)} {s}" for s in (STATE_WAITING, STATE_BLOCKED, STATE_STALLED, STATE_WORKING, STATE_IDLE)]
     out.append(f"{' · '.join(summary)} · {handoffs} Handoff due")
-    for s in board.see_also:
-        out.append(s)
+    out += list(board.see_also)
     out.append("")
 
     open_asks = [a for a in asks if a.status == "open"]
@@ -901,7 +950,8 @@ def render_main(cfg: Config, board: BoardConfig, tabs: list[Tab], offline: dict[
     if open_asks:
         out.append("| Lane | ID | Ask | From | Default if no answer | Deadline (ET) | Status |")
         out.append("|---|---|---|---|---|---|---|")
-        for a in sorted(open_asks, key=lambda a: (a.deadline_at or dt.datetime.max.replace(tzinfo=dt.timezone.utc), a.lane, a.id)):
+        never = dt.datetime.max.replace(tzinfo=dt.timezone.utc)
+        for a in sorted(open_asks, key=lambda a: (a.deadline_at or never, a.lane, a.id)):
             deadline = cell(a.deadline or "none") + (" **(past: default applies)**" if a.overdue else "")
             status = cell(a.status_text) + ("" if a.in_format else " ⚠")
             out.append(f"| {cell(a.lane)} | {cell(a.id)} | {cell(a.ask, 200)} | {cell(a.from_)} | {cell(a.default)} | {deadline} | {status} |")
@@ -917,7 +967,7 @@ def render_main(cfg: Config, board: BoardConfig, tabs: list[Tab], offline: dict[
         out.append("")
         out.append("Open markers with no matching tab:")
         out.append("")
-        for m in sorted(orphan_markers, key=lambda m: m.at, reverse=True):
+        for m in sorted(orphan_markers, key=lambda m: (m.at, m.id), reverse=True):
             out.append(f"- `{m.path.name}` ({m.kind.lower()}, {fmt_et(m.at, tz)}): {cell(m.first_line)}")
     out.append("")
 
@@ -925,12 +975,10 @@ def render_main(cfg: Config, board: BoardConfig, tabs: list[Tab], offline: dict[
     out.append("")
     out.append("| Machine | Session › Tab | State | Note | Agent · context | Last activity (ET) |")
     out.append("|---|---|---|---|---|---|")
-    for h in hosts:
-        if h.name in offline:
-            out.append(f"| {cell(h.name)} | — | {STATE_OFFLINE} | {cell(offline[h.name])} | — | — |")
+    out += host_problem_rows(results, 6)
     for t in sorted(tabs, key=lambda t: (STATE_ORDER.get(t.state, 9), t.machine, t.session, t.tab, t.pane_index)):
-        note = t.note if not t.screen_error else (t.note or f"screen unreadable: {t.screen_error}")
-        out.append(f"| {cell(t.machine)} | {cell(t.where, 80)} | {state_cell(t)} | {cell(note)} | {cell(agent_cell(t, cfg))} | {fmt_et(t.last_activity, tz)} |")
+        note = t.note or (f"screen unreadable: {t.screen_error}" if t.screen_error else "")
+        out.append(f"| {cell(t.machine)} | {cell(t.where, 80)} | {state_cell(t)} | {cell(note)} | {cell(agent_cell(t))} | {fmt_et(t.last_activity, tz)} |")
     out.append("")
 
     if todoist is not None:
@@ -940,19 +988,24 @@ def render_main(cfg: Config, board: BoardConfig, tabs: list[Tab], offline: dict[
         out.append("")
         if isinstance(todoist, str):
             out.append(todoist)
+            out.append("")
         elif not todoist:
-            out.append("Empty.")
+            out.append("No open tasks.")
+            out.append("")
         else:
-            for task in todoist:
-                labels = " ".join(f"`{l}`" for l in task.get("labels") or [])
-                due = (task.get("due") or {}).get("date")
-                bits = [cell(task.get("content"), 160)]
-                if due:
-                    bits.append(f"due {cell(due)}")
-                if labels:
-                    bits.append(labels)
-                out.append("- " + " · ".join(bits))
-        out.append("")
+            for project, tasks in todoist:
+                out.append(f"### {cell(project)} ({len(tasks)})")
+                out.append("")
+                for task in tasks:
+                    labels = " ".join(f"`{cell(l)}`" for l in task.get("labels") or [])
+                    due = (task.get("due") or {}).get("date")
+                    bits = [cell(task.get("content"), 160)]
+                    if due:
+                        bits.append(f"due {cell(due)}")
+                    if labels:
+                        bits.append(labels)
+                    out.append("- " + " · ".join(bits))
+                out.append("")
 
     out += legend(cfg)
     return "\n".join(out) + "\n"
@@ -962,51 +1015,45 @@ def legend(cfg: Config) -> list[str]:
     return [
         "## How states are read",
         "",
-        f"- **Blocked**: Rex reports an error, an open `<task>.BLOCKED` marker matches the tab, or its last message starts with BLOCKED.",
-        f"- **Waiting on Noah**: Rex shows a question, permission or sign-in prompt, an open ask in a lane `_asks.md` is from this tab, an open `<task>.WAITING` marker matches it, or its last message ends on a question.",
-        f"- **Working**: Rex reports working, or subagents are working.",
+        "- **Blocked**: Rex reports an error, an open `<task>.BLOCKED` marker matches the tab, or its last message starts with BLOCKED.",
+        "- **Waiting on Noah**: Rex shows a question, permission or sign-in prompt, an open ask in a lane `_asks.md` is from this tab, an open `<task>.WAITING` marker matches it, or its last message ends on a question.",
+        "- **Working**: Rex reports working, or subagents are working.",
         f"- **Stalled**: working, or holding an open task (`<task>-…-TASK.md` with no `<task>.DONE`), with no change for {cfg.stall_hours:g} hours.",
         f"- **Idle**: anything else. **Handoff due**: context above {cfg.handoff_context_pct:g}%.",
-        "- Last activity is the later of Rex's last status change, the last screen change this board saw, and the task's files. Generated every 15 minutes by `rex-status-board` (no model calls); edits here are overwritten.",
+        "- Last activity is the latest of Rex's last status change, the last screen change this board saw, and the task's files. Generated every 15 minutes by `rex-status-board` (no model calls); edits here are overwritten.",
         "",
     ]
 
 
-def render_status_only(cfg: Config, board: BoardConfig, tabs: list[Tab], offline: dict[str, str],
-                       hosts: list[HostConfig], now: dt.datetime) -> str:
-    """Labels, program and Rex status only: no screen content, model or context."""
+def status_signal(t: Tab) -> str:
+    if t.rex_state == "error":
+        return "**Error**"
+    if t.rex_state == "blocked":
+        return "**Waiting for input**"
+    if t.rex_state == "working" or t.children_working:
+        return STATE_WORKING
+    return STATE_IDLE
+
+
+def render_status_only(cfg: Config, board: BoardConfig, results: list[HostResult], now: dt.datetime) -> str:
+    """Labels, program and Rex status only: no screen content, titles, messages, model or context."""
     tz = cfg.timezone
+    tabs = [t for r in results for t in r.tabs]
     out = [f"# {board.title}", ""]
-    machines = []
-    for h in hosts:
-        n = sum(1 for t in tabs if t.machine == h.name)
-        machines.append(f"{h.name} offline" if h.name in offline else f"{h.name} {n} tab{'s' if n != 1 else ''}")
-    out.append(f"Updated {fmt_et(now, tz)} ET · {' · '.join(machines)}")
-    out.append("Rex status only: no screen content is read from these tabs.")
-    for s in board.see_also:
-        out.append(s)
+    out.append(f"Updated {fmt_et(now, tz)} ET · {machine_summary(results)}")
+    out.append("Rex status only: no screen content, titles or status messages are read from these tabs.")
+    out += list(board.see_also)
     out.append("")
-    out.append("| Machine | Session › Tab | Program | Status | Since (ET) |")
+    out.append("| Machine | Session › Tab | Status | Program | Since (ET) |")
     out.append("|---|---|---|---|---|")
-    for h in hosts:
-        if h.name in offline:
-            out.append(f"| {cell(h.name)} | — | — | {STATE_OFFLINE} | — |")
-
-    def signal(t: Tab) -> str:
-        if t.rex_state == "working" or t.children_working:
-            return STATE_WORKING
-        if t.rex_state == "blocked":
-            return "**Waiting for input**"
-        if t.rex_state == "error":
-            return "**Error**"
-        return STATE_IDLE
-
-    order = {STATE_WORKING: 1, "**Waiting for input**": 0, "**Error**": 0, STATE_IDLE: 2}
-    for t in sorted(tabs, key=lambda t: (order.get(signal(t), 3), t.machine, t.session, t.tab, t.pane_index)):
-        program = t.program if t.program and t.program != "unknown" else "shell"
-        out.append(f"| {cell(t.machine)} | {cell(t.where, 80)} | {cell(program)} | {signal(t)} | {fmt_et(t.status_at, tz)} |")
+    out += host_problem_rows(results, 5)
+    order = {"**Error**": 0, "**Waiting for input**": 0, STATE_WORKING: 1, STATE_IDLE: 2}
+    for t in sorted(tabs, key=lambda t: (order.get(status_signal(t), 3), t.machine, t.session, t.tab, t.pane_index)):
+        program = t.program if t.program and t.program != "unknown" else "—"
+        out.append(f"| {cell(t.machine)} | {cell(t.where, 80)} | {status_signal(t)} | {cell(program)} | {fmt_et(t.status_at, tz)} |")
     out.append("")
-    out.append("Working: Rex reports working or subagents working. Waiting for input: Rex reports blocked. Idle: anything else. Generated every 15 minutes by `rex-status-board`; edits here are overwritten.")
+    out.append("Working: Rex reports working or subagents working. Waiting for input: Rex reports blocked. "
+               "Idle: anything else. Generated every 15 minutes by `rex-status-board`; edits here are overwritten.")
     return "\n".join(out) + "\n"
 
 
@@ -1020,15 +1067,18 @@ def content_key(text: str) -> str:
     return hashlib.sha256(body.encode()).hexdigest()
 
 
-def write_if_changed(path: Path, text: str, last_key: str | None) -> bool:
-    """Atomic write (temp file + rename) unless the content, ignoring its time line, is unchanged."""
-    key = content_key(text)
-    if last_key == key and path.exists():
-        try:
-            if content_key(path.read_text()) == key:
-                return False
-        except OSError:
-            pass
+def write_if_changed(path: Path, text: str) -> bool:
+    """Atomic write (temp file + rename) unless the file already says the same, ignoring its time line.
+
+    Keeps an existing file's permissions; a new board is 0600."""
+    mode = 0o600
+    try:
+        current = path.read_text()
+        mode = stat.S_IMODE(path.stat().st_mode)
+        if content_key(current) == content_key(text):
+            return False
+    except FileNotFoundError:
+        pass
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     try:
@@ -1036,7 +1086,7 @@ def write_if_changed(path: Path, text: str, last_key: str | None) -> bool:
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
-        os.chmod(tmp, 0o644)
+        os.chmod(tmp, mode)
         os.replace(tmp, path)
     except BaseException:
         with contextlib.suppress(FileNotFoundError):
@@ -1045,123 +1095,115 @@ def write_if_changed(path: Path, text: str, last_key: str | None) -> bool:
     return True
 
 
-def append_log(state_dir: Path, line: str) -> None:
+def append_log(state_dir: Path, lines: list[str]) -> None:
     log = state_dir / "board.log"
     with contextlib.suppress(OSError):
         if log.exists() and log.stat().st_size > LOG_MAX_BYTES:
             os.replace(log, state_dir / "board.log.1")
     with open(log, "a") as f:
-        f.write(line.rstrip() + "\n")
+        for line in lines:
+            f.write(line.rstrip() + "\n")
 
 
 # ---------------------------------------------------------------------------
 # Main
 
 
+def build_boards(cfg: Config, results: list[HostResult], now: dt.datetime, log: list[str]) -> dict[str, str]:
+    texts: dict[str, str] = {}
+    for board in cfg.boards.values():
+        mine = [r for r in results if r.host.board == board.name]
+        if board.status_only:
+            texts[board.name] = render_status_only(cfg, board, mine, now)
+            continue
+        asks = [a for p in board.asks for a in read_asks(p, cfg.timezone, log)]
+        markers, open_tasks, task_mtime = scan_markers(board.marker_dirs)
+        default_machine = mine[0].host.name.lower() if mine else ""
+        tabs = [t for r in mine for t in r.tabs]
+        for t in tabs:
+            classify(t, cfg, now, asks, markers, open_tasks, task_mtime, default_machine)
+        matched = {tab_task_id(t) for t in tabs}
+        orphans = [m for m in markers if m.id not in matched]
+        todo = todoist_open_tasks(cfg, board.todoist) if board.todoist else None
+        texts[board.name] = render_main(cfg, board, mine, asks, orphans, todo, now)
+    return texts
+
+
 def run(cfg: Config, state_dir: Path, dry_run: bool) -> int:
     started = time.monotonic()
     now = dt.datetime.now(dt.timezone.utc)
+    stamp = f"{now:%Y-%m-%dT%H:%M:%SZ}"
     log: list[str] = []
-    state_path = state_dir / "state.json"
     try:
-        prev = json.loads(state_path.read_text())
-    except (FileNotFoundError, json.JSONDecodeError):
+        prev = json.loads((state_dir / "state.json").read_text())
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
         prev = {}
 
-    # 1. Collect tabs.
-    tabs: list[Tab] = []
-    offline: dict[str, str] = {}
-    rb_hosts = [h for h in cfg.hosts if h.rexboard_host and not h.server]
-    if rb_hosts:
-        t, off = collect_rexboard(cfg, rb_hosts, log)
-        tabs += t
-        offline.update(off)
-    for h in cfg.hosts:
-        if h.server:
-            t, reason = collect_direct(cfg, h, log)
-            tabs += t
-            if reason:
-                offline[h.name] = reason
-    for h in cfg.hosts:
-        if h.name not in offline:
-            capture_tabs(cfg, h, [t for t in tabs if t.machine == h.name])
+    results = collect_all(cfg)
+    tabs = [t for r in results for t in r.tabs]
+    prev_tabs = prev.get("tabs", {}) if isinstance(prev, dict) and prev.get("v") == STATE_VERSION else {}
+    tab_state = update_activity(tabs, prev_tabs, now)
+    texts = build_boards(cfg, results, now, log)
 
-    # 2. Activity, asks, markers, state.
-    tab_state = update_activity(tabs, prev.get("tabs", {}), now)
-    exit_code = 0
-    board_keys = dict(prev.get("boards", {}))
-    written, unchanged = [], []
-    for board in cfg.boards.values():
-        hosts = [h for h in cfg.hosts if h.board == board.name]
-        names = {h.name for h in hosts}
-        btabs = [t for t in tabs if t.machine in names]
-        if board.status_only:
-            text = render_status_only(cfg, board, btabs, {k: v for k, v in offline.items() if k in names}, hosts, now)
-        else:
-            asks = [a for p in board.asks for a in read_asks(p, cfg.timezone, log)]
-            markers, open_tasks, task_mtime = scan_markers(board.marker_dirs)
-            for t in btabs:
-                classify(t, cfg, now, asks, markers, open_tasks, task_mtime)
-            matched = {tab_task_id(t) for t in btabs}
-            orphans = [m for m in markers if m.id not in matched]
-            todo = todoist_inbox(cfg, board.todoist_project, log) if board.todoist_project else None
-            text = render_main(cfg, board, btabs, {k: v for k, v in offline.items() if k in names},
-                               hosts, asks, orphans, todo, now)
-        if dry_run:
-            sys.stdout.write(text)
-            continue
-        try:
-            if write_if_changed(board.path, text, board_keys.get(board.name)):
-                written.append(board.name)
-            else:
-                unchanged.append(board.name)
-            board_keys[board.name] = content_key(text)
-        except OSError as e:
-            log.append(f"board {board.name}: write failed: {e}")
-            exit_code = 1
-
-    # 3. Remember, log.
-    if not dry_run:
-        state_dir.mkdir(parents=True, exist_ok=True)
-        new_state = {"v": 1, "last_run": now.isoformat(), "tabs": tab_state, "boards": board_keys}
-        fd, tmp = tempfile.mkstemp(prefix=".state.", dir=state_dir)
-        with os.fdopen(fd, "w") as f:
-            json.dump(new_state, f, indent=1)
-        os.replace(tmp, state_path)
-        per_host = " ".join(
-            f"{h.name}={'offline' if h.name in offline else sum(1 for t in tabs if t.machine == h.name)}" for h in cfg.hosts)
-        line = (f"{now:%Y-%m-%dT%H:%M:%SZ} run {time.monotonic() - started:.1f}s {per_host} "
-                f"wrote=[{','.join(written)}] unchanged=[{','.join(unchanged)}]")
-        append_log(state_dir, line)
+    if dry_run:
+        for text in texts.values():
+            sys.stdout.write(text + "\n")
         for l in log:
-            append_log(state_dir, f"{now:%Y-%m-%dT%H:%M:%SZ}   {l}")
-        for name, reason in offline.items():
-            append_log(state_dir, f"{now:%Y-%m-%dT%H:%M:%SZ}   {name} offline: {reason}")
+            print(f"warning: {l}", file=sys.stderr)
+        return 0
+
+    exit_code = 0
+    written, unchanged = [], []
+    for name, text in texts.items():
+        try:
+            (written if write_if_changed(cfg.boards[name].path, text) else unchanged).append(name)
+        except OSError as e:
+            log.append(f"board {name}: write failed: {e}")
+            exit_code = 1
+    state_dir.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".state.", dir=state_dir)
+    with os.fdopen(fd, "w") as f:
+        json.dump({"v": STATE_VERSION, "last_run": now.isoformat(), "tabs": tab_state}, f, indent=1)
+    os.replace(tmp, state_dir / "state.json")
+    per_host = " ".join(f"{r.host.name}={'offline' if r.offline else len(r.tabs)}{'(partial)' if r.gaps else ''}"
+                        for r in results)
+    lines = [f"{stamp} run {time.monotonic() - started:.1f}s {per_host} "
+             f"wrote=[{','.join(written)}] unchanged=[{','.join(unchanged)}]"]
+    for r in results:
+        if r.offline:
+            lines.append(f"{stamp}   {r.host.name} offline: {r.offline}")
+        lines += [f"{stamp}   {r.host.name} not read: {g}" for g in r.gaps]
+    lines += [f"{stamp}   {l}" for l in log]
+    append_log(state_dir, lines)
     return exit_code
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="rex-status-board", description=__doc__.split("\n\n")[0])
-    ap.add_argument("--config", type=Path, default=Path(os.environ.get("REX_STATUS_BOARD_CONFIG", DEFAULT_CONFIG)))
-    ap.add_argument("--state-dir", type=Path, default=Path(os.environ.get("REX_STATUS_BOARD_STATE", DEFAULT_STATE_DIR)))
-    ap.add_argument("--dry-run", action="store_true", help="print the boards; write nothing")
+    ap.add_argument("--config", type=Path, default=None, help="default: $XDG_CONFIG_HOME/rex-status-board/config.json")
+    ap.add_argument("--state-dir", type=Path, default=DEFAULT_STATE_DIR)
+    ap.add_argument("--dry-run", action="store_true", help="print the boards; write nothing (no state, log or lock)")
+    ap.add_argument("--check-config", action="store_true", help="validate the config and exit")
     args = ap.parse_args(argv)
+    config_path = args.config or default_config_path()
     try:
-        cfg = load_config(args.config)
+        cfg = load_config(config_path)
     except BoardError as e:
         print(e, file=sys.stderr)
         return 1
+    if args.check_config:
+        print(f"rex-status-board: config ok: {config_path} ({len(cfg.hosts)} hosts, {len(cfg.boards)} boards)")
+        return 0
+    if args.dry_run:
+        return run(cfg, args.state_dir, dry_run=True)
     args.state_dir.mkdir(parents=True, exist_ok=True)
-    lock = open(args.state_dir / "run.lock", "w")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        print("rex-status-board: another run is in progress", file=sys.stderr)
-        return 3
-    try:
-        return run(cfg, args.state_dir, args.dry_run)
-    finally:
-        lock.close()
+    with open(args.state_dir / "run.lock", "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("rex-status-board: another run is in progress", file=sys.stderr)
+            return 3
+        return run(cfg, args.state_dir, dry_run=False)
 
 
 if __name__ == "__main__":

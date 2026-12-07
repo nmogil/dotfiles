@@ -10,5 +10,5 @@ Nice=10
 MemoryAccounting=yes
 MemoryHigh=128M
 MemoryMax=256M
-TasksMax=32
+TasksMax=256
 TimeoutStartSec=5min

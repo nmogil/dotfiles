@@ -7,10 +7,21 @@
     "main": {
       "path": "~/vault/Streams/_board.md",
       "title": "Status board",
-      "asks": ["~/vault/Streams/lane-a/_asks.md", "~/vault/Streams/lane-b/_asks.md"],
-      "marker_dirs": ["~/.local/state/streams"],
-      "todoist": {"project": "Inbox"},
-      "see_also": ["Status-only tabs: [[_board-other]]"]
+      "asks": [
+        "~/vault/Streams/lane-a/_asks.md",
+        "~/vault/Streams/lane-b/_asks.md"
+      ],
+      "marker_dirs": [
+        "~/.local/state/streams"
+      ],
+      "todoist": {
+        "exclude_projects": [
+          "Other work"
+        ]
+      },
+      "see_also": [
+        "Status-only tabs: [[_board-other]]"
+      ]
     },
     "other": {
       "path": "~/vault/Streams/_board-other.md",
@@ -19,8 +30,23 @@
     }
   },
   "hosts": [
-    {"name": "server", "rexboard_host": "local", "board": "main", "capture": true},
-    {"name": "laptop", "server": "https://laptop-rex.example.ts.net", "board": "main", "capture": true},
-    {"name": "other", "rexboard_host": "other-host-label", "board": "other", "capture": false}
+    {
+      "name": "server",
+      "server": "local",
+      "board": "main",
+      "capture": true
+    },
+    {
+      "name": "laptop",
+      "server": "https://laptop-rex.example.ts.net",
+      "board": "main",
+      "capture": true
+    },
+    {
+      "name": "other",
+      "server": "other-host-label",
+      "board": "other",
+      "capture": false
+    }
   ]
 }

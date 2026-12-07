@@ -6,10 +6,11 @@
 #   ~/.config/systemd/user/rex-status-board.service  from templates/rex-status-board/
 #   ~/.config/systemd/user/rex-status-board.timer    every 15 minutes
 #
-# --apply needs the local config (~/.config/rex-status-board/config.json, from
-# config/rex-status-board/config.example.json); it never writes that file.
-# It enables the timer and runs the board once. It never disables, stops or
-# edits any other unit.
+# --apply needs the local config ($XDG_CONFIG_HOME/rex-status-board/config.json,
+# default ~/.config/..., from config/rex-status-board/config.example.json) and
+# validates it with the script itself; it never writes that file. It runs the
+# board once and enables the timer only if that run succeeds. It never
+# disables, stops or edits any other unit.
 #
 # Exit codes: 0 ok; 1 problem (differs, failed); 2 usage; 3 (--check) not installed.
 set -euo pipefail
@@ -18,7 +19,8 @@ SRC="$ROOT/scripts/rex-status-board.py"
 TPL="$ROOT/templates/rex-status-board"
 BIN="$HOME/.local/bin/rex-status-board"
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
-CONFIG="${REX_STATUS_BOARD_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/rex-status-board/config.json}"
+# The same path the script resolves when the service runs it.
+CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/rex-status-board/config.json"
 SYSTEMCTL="${SYSTEMCTL:-systemctl}"
 
 usage() {
@@ -27,7 +29,7 @@ usage: ./dot board [--dry-run | --check | --apply]
   --dry-run  report what --apply would do (default; changes nothing)
   --check    exit 0 if the script and units match this repo and the timer is enabled,
              3 if not installed, 1 otherwise
-  --apply    install the script and units, enable the timer, run the board once
+  --apply    install the script and units, run the board once, then enable the timer
 USAGE
 }
 
@@ -68,12 +70,12 @@ case "$MODE" in
     [ "$missing" -eq 0 ] && [ "$differs" -eq 0 ] && [ "$enabled" = enabled ] && [ -f "$CONFIG" ] && exit 0
     exit 1 ;;
   --dry-run)
-    say "dry-run: --apply would copy the files marked missing/differs, reload systemd --user, enable the timer and run the board once"
+    say "dry-run: --apply would check the config, copy the files marked missing/differs, reload systemd --user, run the board once and enable the timer"
     exit 0 ;;
 esac
 
 [ -f "$CONFIG" ] || die "no config at $CONFIG; copy config/rex-status-board/config.example.json there and edit it first"
-python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$CONFIG" || die "config is not valid JSON: $CONFIG"
+python3 "$SRC" --config "$CONFIG" --check-config >/dev/null || die "config check failed: $CONFIG"
 mkdir -p "$(dirname "$BIN")" "$UNIT_DIR"
 for pair in "${FILES[@]}"; do
   src="${pair%%:*}" dst="${pair#*:}"
@@ -85,6 +87,7 @@ for pair in "${FILES[@]}"; do
   say "  installed $dst"
 done
 "$SYSTEMCTL" --user daemon-reload
+"$SYSTEMCTL" --user start rex-status-board.service \
+  || die "first run failed, timer not enabled; see journalctl --user -u rex-status-board and ~/.local/state/board/board.log"
 "$SYSTEMCTL" --user enable --now rex-status-board.timer
-"$SYSTEMCTL" --user start rex-status-board.service || die "first run failed; see journalctl --user -u rex-status-board and ~/.local/state/board/board.log"
-say "rex-status-board: timer enabled; first run done (log: ~/.local/state/board/board.log)"
+say "rex-status-board: first run done; timer enabled (log: ~/.local/state/board/board.log)"

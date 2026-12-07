@@ -22,11 +22,12 @@ $EDITOR ~/.config/rex-status-board/config.json   # hosts, board paths, asks file
 ./dot board --check      # 0 ok, 3 not installed, 1 differs or the timer is off
 ```
 
-`--apply` copies the script to `~/.local/bin/rex-status-board` and the units
-from `templates/rex-status-board/` to `~/.config/systemd/user/`, enables
-`rex-status-board.timer`, and runs the service once. It never writes the
-config and never disables, stops or edits another unit. Re-run it after
-pulling a new version.
+`--apply` checks the config with the script itself (`--check-config`), copies
+the script to `~/.local/bin/rex-status-board` and the units from
+`templates/rex-status-board/` to `~/.config/systemd/user/`, runs the service
+once, and enables `rex-status-board.timer` only if that run succeeded. It
+never writes the config and never disables, stops or edits another unit.
+Re-run it after pulling a new version.
 
 The config is local and untracked: host addresses, vault paths and board
 names stay out of this repo.
@@ -34,31 +35,43 @@ names stay out of this repo.
 | Key | Meaning |
 |---|---|
 | `boards.<name>.path` | the Markdown file to write |
-| `boards.<name>.status_only` | `true`: no screen reads, model or context for its hosts |
+| `boards.<name>.status_only` | `true`: its hosts are asked only for labels, program status and, where there's no status, the foreground program's name |
 | `boards.<name>.asks` | `_asks.md` files whose open rows go at the top |
 | `boards.<name>.marker_dirs` | where `<task>.WAITING`, `.BLOCKED`, `.DONE` and `<task>-…-TASK.md` live (searched two levels down) |
-| `boards.<name>.todoist.project` | optional: list this Todoist project, read-only |
-| `hosts[].rexboard_host` | `local` or a `rex hosts` label: read through `rexboard ls --direct` |
-| `hosts[].server` | a Rex server address rexboard doesn't watch: read through Rex's API |
-| `hosts[].capture` | `true`: read the live screen for model, context % and the last message |
+| `boards.<name>.todoist` | optional, read-only: `{"exclude_projects": [...]}` lists open tasks of every other project, grouped by project; `{"projects": [...]}` lists only those |
+| `hosts[].name` | the Machine column; unique |
+| `hosts[].server` | `local` (this machine), a `rex hosts` label, or a Rex server address; unique |
+| `hosts[].capture` | `true`: read the live screen for model, context % and the last message (ignored on a status-only board) |
 | `stall_hours`, `handoff_context_pct` | defaults 2 and 70 |
+| `timeout_s`, `host_budget_s` | per call (15) and per host per run (120); hosts are read in parallel |
+
+The config is checked strictly: duplicate host names or servers, two boards
+on one path, and non-boolean `capture`/`status_only` values are errors.
 
 ## Where the data comes from
 
-- **Rex status.** For hosts in `rex hosts` (and this machine), one
-  `rexboard ls --direct --json --all` snapshot: rexboard's own reading of
-  Rex's program status (working, done, blocked, error, idle), the harness and
-  the time Rex last saw a status change. It doesn't need `rexboard serve`.
-  Hosts that aren't in `rex hosts` are read the same way through Rex's API
-  (`session.list`, `session.view`, the block's `program_status`).
-- **Screens** (capture hosts only). One read of the live screen per tab
-  (`format` with the active area, not the scrollback). From Pi's footer it
-  takes the model, effort and context %; from the text above it, the last
-  paragraph. Shell tabs and other programs only contribute a change hash.
+- **Rex status.** Each host's Rex server, through read-only API calls:
+  `server.version`, `session.list`, `session.view`, and each block's
+  `program_status` (working, done, blocked, error, idle, and when Rex last
+  saw it change). That's the same status rexboard shows. A block with no
+  status record gets `process`, and only its foreground program's name is
+  kept. Every call passes `--autostart=false`, so a run never starts a Rex
+  server; hosts are read in parallel, each within `host_budget_s`.
+- **Screens** (capture hosts only). One `format` read of the live screen per
+  tab (not the scrollback). From Pi's footer it takes the model, effort and
+  context %; from the text above it, the last paragraph. Shell tabs and
+  other programs only contribute a change hash.
 - **Files.** Lane `_asks.md` tables, wait/blocked/done markers and task files.
 
-Every `rex` call passes `--autostart=false`, and rexboard is only run for
-hosts that answered first, so a run never starts a Rex server.
+Status-only hosts get no `format`, `title` or other content call. Rex has no
+narrower status call: the `program_status` reply also carries the program's
+status message, and the `process` reply its path and working
+directory. The board drops those on arrival; they're never logged, kept or
+written.
+
+rexboard itself isn't run: its snapshot (`rexboard ls --direct`) fetches
+terminal titles and status messages from every `rex hosts` entry, and can
+start a local Rex server when none is running.
 
 ## States
 
@@ -80,7 +93,9 @@ is open while `<task>-…-TASK.md` has no `<task>.DONE`.
 
 Last activity is the latest of: Rex's last status change, the last time this
 board saw the screen change (it keeps a hash per tab), and the task's files.
-The footer (token counts, cwd) doesn't count as a change.
+The footer (token counts, cwd), spinner and timer lines, and digits don't
+count as a change. Hashes are kept for 7 days, so a host that was offline for
+a run doesn't lose its history.
 
 ## Asks files
 
@@ -92,7 +107,8 @@ The format is a Markdown table, one row per ask:
 | P-012 | Approve real leads for the agent | lane-a › PM | Stay on test leads | Wed Dec 9 5 PM | open |
 ```
 
-- `from` is the Rex tab, `session › tab` (`mac:` prefix allowed; a note in
+- `from` is the Rex tab, `session › tab`. Without a prefix it means a tab on
+  the board's first host; `<machine>:session › tab` names another (a note in
   parentheses may follow).
 - `deadline` is a date in ET with an optional time (`Tue Dec 8`,
   `Tue Dec 8 5 PM`, `2026-12-08 17:00`) or `none`.
@@ -103,20 +119,23 @@ log. Past-deadline asks are flagged. The board never edits these files.
 
 ## Writes, logs and state
 
-- A board is written to a temp file and renamed into place, and only when its
-  content (ignoring the "Updated" line) changed.
+- A board is written to a temp file and renamed into place, and only when the
+  file on disk says something different (ignoring the "Updated" line). An
+  existing board keeps its permissions; a new one is `0600`.
 - One line per run in `~/.local/state/board/board.log` (rotated at 1 MB):
   duration, tabs per host or `offline`, boards written or unchanged; then any
   warnings. `journalctl --user -u rex-status-board` has the unit's side.
 - `~/.local/state/board/state.json` keeps the screen hashes.
-- An unreachable host shows as one `offline` row; the run still succeeds.
+- An unreachable host shows as one `offline` row, and a session that couldn't
+  be read as a `not read` row; the run still succeeds.
 - A lock (`run.lock`) stops two runs overlapping.
 
 ## Verification
 
 ```sh
-python3 scripts/tests/rex-status-board.test.py   # parsing, states, full runs with a fake rex/rexboard/todoist
+python3 scripts/tests/rex-status-board.test.py   # parsing, states, full runs with a fake rex and todoist
 bash scripts/tests/rex-status-board-setup.test.sh  # installer: temp HOME, stub systemctl
-rex-status-board --dry-run                         # print the boards, write nothing
+rex-status-board --check-config                    # validate the local config
+rex-status-board --dry-run                         # print the boards; no files, state, log or lock
 ./dot board --check
 ```

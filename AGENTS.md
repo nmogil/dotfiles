@@ -105,7 +105,7 @@ bash scripts/tests/claude-hooks.test.sh    # Claude memory-hook merge + idempote
 python3 scripts/tests/rex-safe-upgrade.test.py  # Rex upgrade planning + installer
 python3 scripts/tests/rex-config.test.py   # Mac Rex image-paste installer + conflict/backup checks + Leaf block
 bash scripts/tests/rexboard.test.sh        # rexboard installer: pins, checksums, Homebrew path
-python3 scripts/tests/rex-status-board.test.py  # status board: asks/markers/states, fake rex+rexboard runs
+python3 scripts/tests/rex-status-board.test.py  # status board: asks/markers/states, fake rex runs
 bash scripts/tests/rex-status-board-setup.test.sh  # ./dot board installer: temp HOME, stub systemctl
 bash scripts/tests/leaf.test.sh            # Leaf installer: pins, checksums, Linux PATH link, Mac leaf rex install
 bash scripts/tests/leaf-pi.test.sh         # ./dot leaf pi: extension + skills, upstream removal, links, backups

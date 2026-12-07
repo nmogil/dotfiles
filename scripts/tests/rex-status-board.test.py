@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """rex-status-board: unit tests for parsing and state, plus full runs against a
-fake `rex`, `rexboard` and `todoist`. No Rex server, network or model."""
+fake `rex` and `todoist`. No Rex server, network or model."""
 import datetime as dt
 import importlib.util
 import json
@@ -96,12 +96,52 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(by_id["P-000"].status, "answered")
         self.assertTrue(any("P-002" in l for l in log))
 
+    def test_deadline_rejects_bad_12h(self):
+        self.assertIsNone(rsb.parse_deadline("Dec 8 18 PM", ET, dt.date(2026, 12, 7)))
+        self.assertIsNotNone(rsb.parse_deadline("Dec 8 18:00", ET, dt.date(2026, 12, 7)))
+
+    def test_asks_table_needs_separator_and_stops_at_glued_table(self):
+        md = ("| id | ask | from | default | deadline | status |\n"
+              "| P-1 | not a table: no separator row | x | y | none | open |\n"
+              "\n"
+              "| id | ask | from | default | deadline | status |\n"
+              "|---|---|---|---|---|---|\n"
+              "| P-2 | real | x | y | none | open |\n"
+              "|---|---|\n"
+              "| P-3 | other table glued on | x | y | none | open |\n")
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "_asks.md"
+            p.write_text(md)
+            self.assertEqual([a.id for a in rsb.read_asks(p, ET, [])], ["P-2"])
+
+    def test_spinner_and_counters_are_not_activity(self):
+        a = rsb.Tab(machine="h", session="s", session_id="x", tab="t", window_id="w", block_id="b", program="pi")
+        b = rsb.Tab(machine="h", session="s", session_id="x", tab="t", window_id="w", block_id="b", program="pi")
+        rsb.read_screen(a, "  Done.\n  ◷ 1.2s · 40 words\n  ○ Cooking 12s\n" + PI_SCREEN)
+        rsb.read_screen(b, "  Done.\n  ◷ 3.9s · 41 words\n  ⠙ Thinking 75s\n" + PI_SCREEN)
+        self.assertEqual(a.screen_hash, b.screen_hash)
+
+    def test_stale_child_record_does_not_override_root(self):
+        t = rsb.Tab(machine="h", session="s", session_id="x", tab="t", window_id="w", block_id="b")
+        old, new = NOW - dt.timedelta(hours=1), NOW
+        rsb.apply_status_records(t, [
+            {"state": "working", "app": "pi", "updated_at": iso(new)},
+            {"id": "ask", "state": "blocked", "kind": "question", "updated_at": iso(old)},
+            {"id": "sub", "state": "working", "updated_at": iso(old)},
+        ])
+        self.assertEqual((t.rex_state, t.rex_kind, t.children_working), ("working", None, 0))
+        rsb.apply_status_records(t, [
+            {"state": "working", "app": "pi", "updated_at": iso(old)},
+            {"id": "ask", "state": "blocked", "kind": "question", "updated_at": iso(new)},
+        ])
+        self.assertEqual((t.rex_state, t.rex_kind), ("blocked", "question"))
+
     def test_norm_where(self):
         self.assertEqual(rsb.norm_where("mac:lane-b > Build PM (P-3)"), "lane-b › build pm")
         self.assertEqual(rsb.norm_where("admin → PM"), "admin › pm")
 
     def test_read_screen(self):
-        t = rsb.Tab(machine="h", host_key="h", session="s", session_id="x", tab="t", window_id="w", block_id="b", program="pi")
+        t = rsb.Tab(machine="h", session="s", session_id="x", tab="t", window_id="w", block_id="b", program="pi")
         rsb.read_screen(t, PI_SCREEN)
         self.assertEqual(t.model, "claude-opus-5-5")
         self.assertEqual(t.effort, "high")
@@ -109,16 +149,16 @@ class ParseTests(unittest.TestCase):
         self.assertTrue(t.ends_on_question)
         self.assertEqual(t.last_line, "Want me to merge it once CI is green?")
         # The footer (tokens, cwd) changing must not count as activity.
-        t2 = rsb.Tab(machine="h", host_key="h", session="s", session_id="x", tab="t", window_id="w", block_id="b", program="pi")
+        t2 = rsb.Tab(machine="h", session="s", session_id="x", tab="t", window_id="w", block_id="b", program="pi")
         rsb.read_screen(t2, PI_SCREEN.replace("742k ● 74.2%", "743k ● 74.3%").replace("R52k", "R53k"))
         self.assertEqual(t.screen_hash, t2.screen_hash)
 
     def test_read_screen_skips_tool_boxes_and_shells(self):
-        t = rsb.Tab(machine="h", host_key="h", session="s", session_id="x", tab="t", window_id="w", block_id="b", program="pi")
+        t = rsb.Tab(machine="h", session="s", session_id="x", tab="t", window_id="w", block_id="b", program="pi")
         rsb.read_screen(t, PI_WORKING)
         self.assertEqual(t.last_line, "Done. The PR is open.")
         self.assertFalse(t.ends_on_question)
-        sh = rsb.Tab(machine="h", host_key="h", session="s", session_id="x", tab="t", window_id="w", block_id="b", program="zsh")
+        sh = rsb.Tab(machine="h", session="s", session_id="x", tab="t", window_id="w", block_id="b", program="zsh")
         rsb.read_screen(sh, "root@host | 20:33:34 > ls?\n")
         self.assertIsNone(sh.last_line)
         self.assertFalse(sh.ends_on_question)
@@ -126,11 +166,11 @@ class ParseTests(unittest.TestCase):
 
 def cfg_for(stall_hours=2.0):
     return rsb.Config(hosts=(), boards={}, timezone=ET, stall_hours=stall_hours, handoff_context_pct=70,
-                      rex_bin="rex", rexboard_bin="rexboard", todoist_bin="todoist", timeout_s=5)
+                      rex_bin="rex", todoist_bin="todoist", timeout_s=5, host_budget_s=60)
 
 
 def tab(**kw):
-    base = dict(machine="hermes", host_key="hermes", session="lane-a", session_id="s", tab="Task A",
+    base = dict(machine="hermes", session="lane-a", session_id="s", tab="Task A",
                 window_id="w", block_id="b", program="pi", rex_state="done")
     base.update(kw)
     return rsb.Tab(**base)
@@ -161,6 +201,15 @@ class ClassifyTests(unittest.TestCase):
         self.assertEqual((t.state, t.note), (rsb.STATE_WAITING, "Merge it?"))
         # A question on screen while the agent is still working is not a wait.
         self.assertEqual(self.classify(tab(rex_state="working", ends_on_question=True, last_activity=NOW)).state, rsb.STATE_WORKING)
+
+    def test_ask_machine_prefix(self):
+        mac_ask = self.ask("mac:lane-a › Task A")
+        self.assertEqual(self.classify(tab(), asks=[mac_ask]).state, rsb.STATE_IDLE)          # hermes tab
+        self.assertEqual(self.classify(tab(machine="mac"), asks=[mac_ask]).state, rsb.STATE_WAITING)
+        # No prefix: the board's first host.
+        plain = self.ask("lane-a › Task A")
+        rsb.classify(t := tab(machine="mac"), cfg_for(), NOW, [plain], [], set(), {}, "hermes")
+        self.assertEqual(t.state, rsb.STATE_IDLE)
 
     def test_blocked(self):
         self.assertEqual(self.classify(tab(rex_state="error")).state, rsb.STATE_BLOCKED)
@@ -205,29 +254,32 @@ class MarkerTests(unittest.TestCase):
 
 # --- Full runs against fakes -------------------------------------------------
 
-FAKE_REX = r'''#!/usr/bin/env python3
+FAKE_REX = r"""#!/usr/bin/env python3
 import json, os, sys
 sc = json.load(open(os.environ["FAKE_SCENARIO"]))
 args = sys.argv[1:]
 server = "local"
 if "-S" in args:
     server = args[args.index("-S") + 1]
-with open(os.environ["FAKE_LOG"], "a") as log:
-    log.write(json.dumps({"bin": "rex", "server": server, "args": args}) + "\n")
-assert "--autostart=false" in args, "rex called without --autostart=false"
-srv = sc["servers"].get(server)
-if srv is None or srv.get("offline"):
-    print("dial tcp: connection refused", file=sys.stderr); sys.exit(1)
 i = args.index("api")
 method = args[i + 2]
 params = json.loads(args[i + 3]) if len(args) > i + 3 else {}
+with open(os.environ["FAKE_LOG"], "a") as log:
+    log.write(json.dumps({"bin": "rex", "server": server, "method": method, "block_method": params.get("method"),
+                          "autostart_off": "--autostart=false" in args}) + "\n")
+srv = sc["servers"].get(server)
+if srv is None or srv.get("offline"):
+    print("dial tcp: connection refused", file=sys.stderr); sys.exit(1)
 if method == "server.version":
     print(json.dumps({"version": "test"}))
 elif method == "session.list":
     print(json.dumps({"sessions": [{"session_id": s["id"], "label": s["label"]} for s in srv["sessions"]]}))
 elif method == "session.view":
     s = next(s for s in srv["sessions"] if s["id"] == params["session_id"])
-    print(json.dumps({"windows": [{"window_id": w["id"], "label": w["label"], "layers": [{"blocks": [{"block_id": b} for b in w["blocks"]]}]} for w in s["windows"]]}))
+    if s.get("view_fails"):
+        print("session went away", file=sys.stderr); sys.exit(1)
+    print(json.dumps({"windows": [{"window_id": w["id"], "label": w["label"],
+                                   "layers": [{"blocks": [{"block_id": b} for b in w["blocks"]]}]} for w in s["windows"]]}))
 elif method == "block.method":
     b = srv["blocks"][params["block_id"]]
     m = params["method"]
@@ -236,48 +288,51 @@ elif method == "block.method":
     elif m == "format":
         print(json.dumps({"content": b.get("screen", "")}))
     elif m == "process":
-        print(json.dumps({"foreground": {"name": b.get("process", "zsh"), "argv0": b.get("process", "zsh")}}))
+        print(json.dumps({"foreground": {"name": b.get("process", "zsh"), "argv0": "-zsh", "cwd": "/secret/cwd"}}))
+    elif m == "title":
+        print(json.dumps({"title": "secret title"}))
     else:
         print("no such method", file=sys.stderr); sys.exit(1)
 else:
     print("unknown method " + method, file=sys.stderr); sys.exit(1)
-'''
+"""
 
-FAKE_REXBOARD = r'''#!/usr/bin/env python3
-import json, os, sys
-sc = json.load(open(os.environ["FAKE_SCENARIO"]))
-args = sys.argv[1:]
-with open(os.environ["FAKE_LOG"], "a") as log:
-    log.write(json.dumps({"bin": "rexboard", "args": args}) + "\n")
-assert args[:4] == ["ls", "--direct", "--json", "--all"], args
-rows = sc["rexboard_rows"]
-if "--host" in args:
-    h = args[args.index("--host") + 1]
-    rows = [r for r in rows if r["host"] == h]
-print(json.dumps(rows))
-'''
-
-FAKE_TODOIST = r'''#!/usr/bin/env python3
+FAKE_TODOIST = r"""#!/usr/bin/env python3
 import json, os, sys
 args = sys.argv[1:]
 with open(os.environ["FAKE_LOG"], "a") as log:
     log.write(json.dumps({"bin": "todoist", "args": args}) + "\n")
 if args[0] == "projects":
-    print(json.dumps({"results": [{"id": "p1", "name": "Inbox"}]}))
+    print(json.dumps({"results": [{"id": "p1", "name": "Inbox"}, {"id": "p2", "name": "Work"}, {"id": "p3", "name": "Home"}]}))
 elif args[0] == "list":
-    print(json.dumps({"results": [{"content": "Call the bank", "labels": ["noah"], "due": {"date": "2026-12-08"}},
-                                  {"content": "Delegate: tidy notes", "labels": ["agent"]}], "next_cursor": None}))
+    print(json.dumps({"results": [{"content": "Call the bank", "labels": ["noah"], "due": {"date": "2026-12-08"}, "project_id": "p3"},
+                                  {"content": "Delegate: tidy notes", "labels": ["agent"], "project_id": "p1"},
+                                  {"content": "Work-only task", "labels": [], "project_id": "p2"}], "next_cursor": None}))
 else:
     print("write command refused by test", file=sys.stderr); sys.exit(9)
-'''
+"""
 
 
-def rb_row(host, session, tab, block, state="done", harness="pi", updated=None, children=None):
-    return {"key": f"{host}/{block}", "host": host, "session_id": f"sess-{session}", "session": session,
-            "window_id": f"win-{tab}", "tab": tab, "block_id": block, "harness": harness, "process": "node",
-            "state": state, "kind": None, "since": iso(updated or NOW), "since_estimated": False,
-            "updated_at": iso(updated or NOW), "children": children or {}, "usage": None,
-            "title": "π - secret title", "msg": "secret msg", "ask": None}
+def rec(state, at=None, kind=None, msg="secret msg"):
+    r = {"state": state, "app": "pi", "effective_app": "pi", "updated_at": iso(at or NOW), "msg": msg}
+    if kind:
+        r["kind"] = kind
+    return r
+
+
+def server(sessions):
+    """sessions: {label: {tab: (block_id, block)}}"""
+    out = {"sessions": [], "blocks": {}}
+    for si, (slabel, tabs) in enumerate(sessions.items()):
+        windows = []
+        for wi, (tlabel, blocks) in enumerate(tabs.items()):
+            ids = []
+            for bid, block in blocks:
+                out["blocks"][bid] = block
+                ids.append(bid)
+            windows.append({"id": f"win-{slabel}-{wi}", "label": tlabel, "blocks": ids})
+        out["sessions"].append({"id": f"sess-{slabel}", "label": slabel, "windows": windows})
+    return out
 
 
 class RunTests(unittest.TestCase):
@@ -287,7 +342,7 @@ class RunTests(unittest.TestCase):
         self.d = d
         bin_dir = d / "bin"
         bin_dir.mkdir()
-        for name, src in (("rex", FAKE_REX), ("rexboard", FAKE_REXBOARD), ("todoist", FAKE_TODOIST)):
+        for name, src in (("rex", FAKE_REX), ("todoist", FAKE_TODOIST)):
             p = bin_dir / name
             p.write_text(src)
             p.chmod(0o755)
@@ -299,41 +354,37 @@ class RunTests(unittest.TestCase):
         markers.mkdir(parents=True)
         (markers / "68h.BLOCKED").write_text("68h BLOCKED: needs a key\n")
         old = NOW - dt.timedelta(hours=5)
-        self.scenario = {
-            "servers": {
-                "local": {"sessions": [], "blocks": {
-                    "b-task": {"screen": PI_WORKING}, "b-ask": {"screen": PI_SCREEN},
-                    "b-68h": {"screen": PI_WORKING}, "b-sh": {"screen": "root@h | 20:33:34 >\n"}}},
-                "fw-label": {"sessions": [], "blocks": {}},
-                "https://mac.example": {
-                    "sessions": [{"id": "sm", "label": "personal", "windows": [{"id": "wm", "label": "site", "blocks": ["bm"]}]}],
-                    "blocks": {"bm": {"records": [{"state": "working", "app": "pi", "effective_app": "pi", "updated_at": iso(NOW)}],
-                                      "screen": PI_WORKING}}},
-            },
-            "rexboard_rows": [
-                rb_row("local", "lane-a", "Task A", "b-task", state="working"),
-                rb_row("local", "lane-a", "PM", "b-ask", state="done", updated=old),
-                rb_row("local", "lane-a", "68h fix", "b-68h", state="done"),
-                rb_row("local", "lane-a", "lane", "b-sh", state="unknown", harness=None),
-                rb_row("fw-label", "acct", "PM", "fw-1", state="working"),
-                rb_row("fw-label", "acct", "notes", "fw-2", state="idle"),
-            ],
-        }
+        self.scenario = {"servers": {
+            "local": server({"lane-a": {
+                "Task A": [("b-task", {"records": [rec("working")], "screen": PI_WORKING})],
+                "PM": [("b-ask", {"records": [rec("done", old)], "screen": PI_SCREEN})],
+                "68h fix": [("b-68h", {"records": [rec("done")], "screen": PI_WORKING})],
+                "lane": [("b-sh", {"process": "zsh", "screen": "root@h | 20:33:34 >\n"})],
+            }}),
+            "fw-label": server({"acct": {
+                "PM": [("fw-1", {"records": [rec("working")], "screen": PI_SCREEN})],
+                "notes": [("fw-2", {"records": [rec("idle")], "screen": PI_SCREEN}),
+                          ("fw-3", {"process": "leaf", "screen": PI_SCREEN})],
+            }}),
+            "https://mac.example": server({"personal": {
+                "site": [("bm", {"records": [rec("working")], "screen": PI_WORKING})],
+            }}),
+        }}
         self.write_scenario()
         self.config = d / "config.json"
         self.config.write_text(json.dumps({
-            "rex_bin": str(bin_dir / "rex"), "rexboard_bin": str(bin_dir / "rexboard"), "todoist_bin": str(bin_dir / "todoist"),
-            "timeout_s": 5,
+            "rex_bin": str(bin_dir / "rex"), "todoist_bin": str(bin_dir / "todoist"), "timeout_s": 5,
             "boards": {
                 "main": {"path": str(self.vault / "_board.md"), "title": "Board",
                          "asks": [str(self.vault / "lane-a" / "_asks.md"), str(self.vault / "lane-b" / "_asks.md")],
-                         "marker_dirs": [str(d / "streams")], "todoist": {"project": "Inbox"}},
+                         "marker_dirs": [str(d / "streams")], "todoist": {"exclude_projects": ["Work"]}},
                 "other": {"path": str(self.vault / "_board-other.md"), "title": "Other", "status_only": True},
             },
             "hosts": [
-                {"name": "hermes", "rexboard_host": "local", "board": "main", "capture": True},
+                {"name": "hermes", "server": "local", "board": "main", "capture": True},
                 {"name": "mac", "server": "https://mac.example", "board": "main", "capture": True},
-                {"name": "other", "rexboard_host": "fw-label", "board": "other", "capture": True},
+                # capture: true is ignored on a status-only board.
+                {"name": "other", "server": "fw-label", "board": "other", "capture": True},
             ],
         }))
         self.state = d / "state"
@@ -344,9 +395,9 @@ class RunTests(unittest.TestCase):
     def write_scenario(self):
         (self.d / "scenario.json").write_text(json.dumps(self.scenario))
 
-    def run_board(self):
+    def run_board(self, *extra):
         env = dict(os.environ, FAKE_SCENARIO=str(self.d / "scenario.json"), FAKE_LOG=str(self.log))
-        return subprocess.run([sys.executable, str(SCRIPT), "--config", str(self.config), "--state-dir", str(self.state)],
+        return subprocess.run([sys.executable, str(SCRIPT), "--config", str(self.config), "--state-dir", str(self.state), *extra],
                               capture_output=True, text=True, env=env, timeout=60)
 
     def calls(self):
@@ -362,68 +413,110 @@ class RunTests(unittest.TestCase):
         self.assertRegex(main, r"\| hermes \| lane-a › Task A \| \*\*Waiting on Noah\*\* \| ask P-001")
         self.assertRegex(main, r"\| hermes \| lane-a › PM \| \*\*Waiting on Noah\*\* · Handoff due \| ask P-003")
         self.assertRegex(main, r"\| hermes \| lane-a › 68h fix \| \*\*Blocked\*\* \| 68h\.BLOCKED")
+        self.assertRegex(main, r"\| hermes \| lane-a › lane \| Idle \|  \| zsh \|")
         self.assertRegex(main, r"\| mac \| personal › site \| Working \|")
         self.assertIn("claude-opus-5-5 · high · 74%", main)
-        self.assertIn("## Todoist inbox (Noah)", main)
+        self.assertIn("### Home (1)", main)
         self.assertIn("- Call the bank · due 2026-12-08 · `noah`", main)
+        self.assertIn("### Inbox (1)", main)
+        self.assertNotIn("Work-only task", main)                  # excluded project
         self.assertNotIn("acct", main)
-        # Status-only board: labels, program, status. Nothing from the screen or titles.
-        self.assertRegex(other, r"\| other \| acct › PM \| pi \| Working \|")
-        self.assertRegex(other, r"\| other \| acct › notes \| pi \| Idle \|")
-        for leak in ("secret", "claude-opus", "%"):
-            self.assertNotIn(leak, other.replace("Rex status only", ""))
+        # Status-only board: labels, program, status.
+        self.assertRegex(other, r"\| other \| acct › PM \| Working \| pi \|")
+        self.assertRegex(other, r"\| other \| acct › notes \(pane 1\) \| Idle \| pi \|")
+        self.assertRegex(other, r"\| other \| acct › notes \(pane 2\) \| Idle \| leaf \|")
+        for leak in ("secret", "claude-opus", "%", "Want me"):
+            self.assertNotIn(leak, other)
         calls = self.calls()
-        fw_calls = [c for c in calls if c["bin"] == "rex" and c.get("server") == "fw-label"]
-        self.assertTrue(fw_calls)
-        for c in fw_calls:
-            self.assertNotIn("block.method", c["args"], "status-only host was asked for block content")
+        self.assertTrue(all(c["autostart_off"] for c in calls if c["bin"] == "rex"), "a rex call could autostart a server")
+        fw = [c for c in calls if c["bin"] == "rex" and c["server"] == "fw-label"]
+        self.assertEqual({c["method"] for c in fw}, {"server.version", "session.list", "session.view", "block.method"})
+        self.assertEqual({c["block_method"] for c in fw if c["method"] == "block.method"}, {"program_status", "process"})
+        # process only for the block with no status record.
+        self.assertEqual(sum(1 for c in fw if c["block_method"] == "process"), 1)
+        self.assertFalse([c for c in calls if c.get("block_method") == "title"])
         # Todoist: read-only commands only.
         self.assertEqual({c["args"][0] for c in calls if c["bin"] == "todoist"}, {"projects", "list"})
         self.assertIn("wrote=[main,other]", (self.state / "board.log").read_text())
+        # New boards are private.
+        self.assertEqual(stat_mode(self.vault / "_board.md"), 0o600)
 
-    def test_second_run_writes_nothing(self):
+    def test_second_run_writes_nothing_and_keeps_mode(self):
         self.assertEqual(self.run_board().returncode, 0)
         p = self.vault / "_board.md"
-        before = (p.stat().st_mtime_ns, p.read_text())
+        os.chmod(p, 0o640)
+        before = p.read_text()
         os.utime(p, ns=(1, 1))
+        (self.state / "state.json").unlink()                    # losing state must not force a rewrite
         self.assertEqual(self.run_board().returncode, 0)
         self.assertEqual(p.stat().st_mtime_ns, 1, "unchanged board was rewritten")
-        self.assertIn("unchanged=[main,other]", [l for l in (self.state / "board.log").read_text().splitlines() if " run " in l][-1])
-        # A real change is written.
-        self.scenario["rexboard_rows"][0]["state"] = "error"
+        runs = [l for l in (self.state / "board.log").read_text().splitlines() if " run " in l]
+        self.assertIn("unchanged=[main,other]", runs[-1])
+        # A real change is written, keeping the file's mode.
+        self.scenario["servers"]["local"]["blocks"]["b-task"]["records"] = [rec("error")]
         self.write_scenario()
         self.assertEqual(self.run_board().returncode, 0)
         self.assertNotEqual(p.stat().st_mtime_ns, 1)
         self.assertRegex(p.read_text(), r"lane-a › Task A \| \*\*Blocked\*\*")
-        self.assertNotEqual(before[1], p.read_text())
+        self.assertNotEqual(before, p.read_text())
+        self.assertEqual(stat_mode(p), 0o640)
 
-    def test_offline_hosts(self):
+    def test_offline_and_partial_hosts(self):
         self.scenario["servers"]["https://mac.example"]["offline"] = True
         self.scenario["servers"]["fw-label"]["offline"] = True
+        self.scenario["servers"]["local"]["sessions"].append(
+            {"id": "sess-gone", "label": "gone", "windows": [], "view_fails": True})
         self.write_scenario()
         r = self.run_board()
         self.assertEqual(r.returncode, 0, r.stderr)
         main = (self.vault / "_board.md").read_text()
         self.assertRegex(main, r"\| mac \| — \| offline \| dial tcp: connection refused")
-        self.assertIn("lane-a › Task A", main)                  # hermes still listed
-        self.assertRegex((self.vault / "_board-other.md").read_text(), r"\| other \| — \| — \| offline \|")
-        # rexboard was asked only for the live host, so it never tried the dead one.
-        rb = [c for c in self.calls() if c["bin"] == "rexboard"]
-        self.assertEqual([c["args"][-2:] for c in rb], [["--host", "local"]])
+        self.assertRegex(main, r"\| hermes \| — \| not read \| session gone: session went away")
+        self.assertIn("hermes 4 tabs (partial)", main)
+        self.assertIn("lane-a › Task A", main)                    # hermes still listed
+        self.assertRegex((self.vault / "_board-other.md").read_text(), r"\| other \| — \| offline \|")
 
-    def test_local_rex_down_never_runs_rexboard_for_it(self):
-        self.scenario["servers"]["local"]["offline"] = True
+    def test_activity_survives_an_offline_run(self):
+        self.assertEqual(self.run_board().returncode, 0)
+        before = json.loads((self.state / "state.json").read_text())["tabs"]
+        self.assertIn("mac/bm", before)
+        self.scenario["servers"]["https://mac.example"]["offline"] = True
         self.write_scenario()
         self.assertEqual(self.run_board().returncode, 0)
-        rb = [c for c in self.calls() if c["bin"] == "rexboard"]
-        self.assertTrue(all("local" not in c["args"] and "--host" in c["args"] for c in rb), rb)
-        self.assertRegex((self.vault / "_board.md").read_text(), r"\| hermes \| — \| offline \|")
+        after = json.loads((self.state / "state.json").read_text())["tabs"]
+        self.assertEqual(after["mac/bm"]["screen_hash"], before["mac/bm"]["screen_hash"])
 
-    def test_bad_config(self):
+    def test_dry_run_writes_nothing(self):
+        r = self.run_board("--dry-run")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("# Board", r.stdout)
+        self.assertFalse(self.state.exists())
+        self.assertFalse((self.vault / "_board.md").exists())
+
+    def test_bad_configs(self):
         self.config.write_text("{")
         r = self.run_board()
         self.assertEqual(r.returncode, 1)
         self.assertIn("not valid JSON", r.stderr)
+        good = {"boards": {"a": {"path": str(self.d / "a.md")}, "b": {"path": str(self.d / "b.md"), "status_only": True}}}
+        bad = [
+            ({"hosts": [{"name": "x", "board": "a"}, {"name": "x", "server": "s", "board": "a"}]}, "used twice"),
+            ({"hosts": [{"name": "x", "board": "a"}, {"name": "y", "server": "local", "board": "b"}]}, "same Rex server"),
+            ({"hosts": [{"name": "x", "board": "a", "capture": "yes"}]}, "true or false"),
+            ({"hosts": [{"name": "x", "board": "a"}], "boards": {"a": {"path": "/tmp/same.md"}, "b": {"path": "/tmp/same.md"}}},
+             "two boards"),
+        ]
+        for extra, msg in bad:
+            self.config.write_text(json.dumps({**good, **extra}))
+            r = self.run_board("--check-config")
+            self.assertEqual(r.returncode, 1, extra)
+            self.assertIn(msg, r.stderr)
+        self.config.write_text(json.dumps({**good, "hosts": [{"name": "x", "board": "a"}]}))
+        self.assertEqual(self.run_board("--check-config").returncode, 0)
+
+
+def stat_mode(p):
+    return p.stat().st_mode & 0o777
 
 
 if __name__ == "__main__":
