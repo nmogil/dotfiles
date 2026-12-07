@@ -1162,18 +1162,40 @@ def content_key(text: str) -> str:
     return hashlib.sha256(body.encode()).hexdigest()
 
 
+def open_dir_nofollow(directory: Path) -> int:
+    """Open an absolute directory path one component at a time, never following a symlink.
+
+    Missing directories are created on the way. Raises OSError (ELOOP or
+    ENOTDIR) if any component is a symlink or not a directory."""
+    if not directory.is_absolute():
+        raise OSError(f"{directory} is not an absolute path")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open("/", flags)
+    try:
+        for part in directory.parts[1:]:
+            try:
+                nxt = os.open(part, flags, dir_fd=fd)
+            except FileNotFoundError:
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(part, 0o755, dir_fd=fd)
+                nxt = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 def write_if_changed(path: Path, text: str) -> bool:
     """Atomic write (temp file + rename) unless the file already says the same, ignoring its time line.
 
-    The directory is opened once without following a symlink, and the read,
-    the temp file and the rename all go through that descriptor, so a
-    directory swapped mid-write can't redirect it. A board that is a symlink
+    The directory is opened component by component without following any
+    symlink, and the read, the temp file and the rename all go through that
+    descriptor, so no directory swapped for a symlink can redirect it. A board that is a symlink
     or not a regular file is refused. Keeps an existing file's permissions;
     a new board is 0600."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.parent.resolve() != path.parent:
-        raise OSError(f"{path.parent} goes through a symlink; not writing through it")
-    dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    dfd = open_dir_nofollow(path.parent)
     try:
         name, mode = path.name, 0o600
         try:

@@ -633,6 +633,21 @@ class RunTests(unittest.TestCase):
         self.assertEqual(target.read_text(), "keep me\n")
         self.assertIn("symlink", (self.state / "board.log").read_text())
 
+    def test_intermediate_symlink_is_refused_at_write_time(self):
+        outside = self.d / "outside"
+        (outside / "sub").mkdir(parents=True)
+        base = self.d / "vault2"
+        (base / "sub").mkdir(parents=True)
+        board = base / "sub" / "b.md"
+        self.assertTrue(rsb.write_if_changed(board, "x\n"))
+        # Swap an ancestor for a symlink after the config was checked.
+        (base / "sub" / "b.md").unlink()
+        (base / "sub").rmdir()
+        (base / "sub").symlink_to(outside / "sub")
+        with self.assertRaises(OSError):
+            rsb.write_if_changed(board, "y\n")
+        self.assertFalse((outside / "sub" / "b.md").exists())
+
     def test_null_privacy_flags_are_rejected(self):
         for board_extra, host_extra in (({"status_only": None}, {}), ({}, {"capture": None})):
             cfg = {"boards": {"a": {"path": str(self.d / "a.md"), **board_extra}},

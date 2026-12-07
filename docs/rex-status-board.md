@@ -137,8 +137,9 @@ log. Past-deadline asks are flagged. The board never edits these files.
   file on disk says something different (ignoring the "Updated" line). An
   existing board keeps its permissions; a new one is `0600`. A board path
   that is a symlink or not a regular file, or whose directory goes through a
-  symlink, is refused, not followed. The directory is opened once (no
-  symlink following) and the read, temp file and rename all use it.
+  symlink, is refused, not followed. The directory is opened one path
+  component at a time without following symlinks, and the read, temp file
+  and rename all go through it.
 - One line per run in `~/.local/state/board/board.log` (rotated at 1 MB):
   duration, tabs per host or `offline`, boards written or unchanged; then any
   warnings. `journalctl --user -u rex-status-board` has the unit's side.
