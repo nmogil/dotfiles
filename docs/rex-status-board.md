@@ -38,7 +38,7 @@ names stay out of this repo.
 | `boards.<name>.status_only` | `true`: its hosts are asked only for labels, program status and, where there's no status, the foreground program's name |
 | `boards.<name>.asks` | `_asks.md` files whose open rows go at the top |
 | `boards.<name>.marker_dirs` | where `<task>.WAITING`, `.BLOCKED`, `.DONE` and `<task>-…-TASK.md` live (searched two levels down) |
-| `boards.<name>.todoist` | optional, read-only: `{"exclude_projects": [...]}` lists open tasks of every other project, grouped by project; `{"projects": [...]}` lists only those |
+| `boards.<name>.todoist` | optional, read-only: `{"exclude_projects": [...]}` lists open tasks of every other project, grouped by project; `{"projects": [...]}` lists only those (an empty list lists nothing) |
 | `hosts[].name` | the Machine column; unique |
 | `hosts[].server` | `local` (this machine), a `rex hosts` label, or a Rex server address; unique |
 | `hosts[].capture` | `true`: read the live screen for model, context % and the last message (ignored on a status-only board) |
@@ -46,7 +46,8 @@ names stay out of this repo.
 | `timeout_s`, `host_budget_s` | per call (15) and per host per run (120); hosts are read in parallel |
 
 The config is checked strictly: duplicate host names or servers, two boards
-on one path, and non-boolean `capture`/`status_only` values are errors.
+on one path, `capture`/`status_only` values other than `true` or `false`
+(`null` included), and unknown Todoist keys are errors.
 
 ## Where the data comes from
 
@@ -67,7 +68,16 @@ Status-only hosts get no `format`, `title` or other content call. Rex has no
 narrower status call: the `program_status` reply also carries the program's
 status message, and the `process` reply its path and working
 directory. The board drops those on arrival; they're never logged, kept or
-written.
+written. Errors from those hosts are reduced to the failed call's name
+(`server.version failed`), so no stderr text from that machine is written.
+
+Screens are read only after every host's status is in, and never from:
+
+- a capture host that may be the same Rex server as a status-only host (its
+  label, `rex hosts` endpoints, hostname or IP address match): that host's
+  screens are skipped for the run, with a `not read` row;
+- a block whose Rex host id belongs to a status-only machine. Those ids are
+  remembered in the state file, so this holds while that machine is offline.
 
 rexboard itself isn't run: its snapshot (`rexboard ls --direct`) fetches
 terminal titles and status messages from every `rex hosts` entry, and can
@@ -82,6 +92,7 @@ start a local Rex server when none is running.
 | Working | Rex reports `working`, or subagents do |
 | Stalled | working, or holding an open task, with no change for `stall_hours` |
 | Idle | anything else |
+| not read | Rex's status for the tab couldn't be read this run |
 
 **Handoff due** is added to the state when context is above
 `handoff_context_pct`.
@@ -121,7 +132,8 @@ log. Past-deadline asks are flagged. The board never edits these files.
 
 - A board is written to a temp file and renamed into place, and only when the
   file on disk says something different (ignoring the "Updated" line). An
-  existing board keeps its permissions; a new one is `0600`.
+  existing board keeps its permissions; a new one is `0600`. A board path
+  that is a symlink or not a regular file is refused, not followed.
 - One line per run in `~/.local/state/board/board.log` (rotated at 1 MB):
   duration, tabs per host or `offline`, boards written or unchanged; then any
   warnings. `journalctl --user -u rex-status-board` has the unit's side.

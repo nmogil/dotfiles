@@ -47,6 +47,7 @@ import hashlib
 import json
 import os
 import re
+import socket
 import stat
 import subprocess
 import sys
@@ -54,6 +55,7 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Any, Iterable
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
 
@@ -74,7 +76,8 @@ STATE_WORKING = "Working"
 STATE_STALLED = "Stalled"
 STATE_IDLE = "Idle"
 STATE_OFFLINE = "offline"
-STATE_ORDER = {STATE_BLOCKED: 0, STATE_WAITING: 1, STATE_STALLED: 2, STATE_WORKING: 3, STATE_IDLE: 4}
+STATE_UNREAD = "not read"
+STATE_ORDER = {STATE_BLOCKED: 0, STATE_WAITING: 1, STATE_STALLED: 2, STATE_WORKING: 3, STATE_UNREAD: 4, STATE_IDLE: 5}
 
 ASK_STATUSES = ("open", "answered", "defaulted", "dropped")
 TASK_ID_RE = re.compile(r"^([0-9]{1,3}[a-z]?)\b", re.IGNORECASE)
@@ -105,6 +108,7 @@ class HostConfig:
     board: str           # which board the host's rows go to
     capture: bool        # may we read the tab's screen? Never on a status-only board.
     server: str | None   # a `rex hosts` label or server address; None = this machine
+    restricted: bool = False   # on a status-only board: labels and status only
 
 
 @dataclasses.dataclass(frozen=True)
@@ -136,12 +140,35 @@ def _expand(p: str) -> Path:
     return Path(os.path.expanduser(os.path.expandvars(p)))
 
 
-def _bool(value: Any, what: str, default: bool) -> bool:
-    if value is None:
+def _bool(obj: dict[str, Any], key: str, what: str, default: bool) -> bool:
+    """A privacy flag: absent means the default; anything but true/false (null included) is an error."""
+    if key not in obj:
         return default
+    value = obj[key]
     if not isinstance(value, bool):
-        raise BoardError(f"rex-status-board: {what} must be true or false, not {value!r}")
+        raise BoardError(f"rex-status-board: {what} must be true or false, not {json.dumps(value)}")
     return value
+
+
+def check_todoist_spec(spec: Any, board: str) -> dict[str, Any] | None:
+    if spec is None:
+        return None
+    if not isinstance(spec, dict) or not set(spec) <= {"projects", "exclude_projects", "project"}:
+        raise BoardError(f"rex-status-board: board {board!r}: todoist takes projects or exclude_projects")
+    for key in ("projects", "exclude_projects"):
+        if key in spec and not (isinstance(spec[key], list) and all(isinstance(x, str) for x in spec[key])):
+            raise BoardError(f"rex-status-board: board {board!r}: todoist {key} must be a list of names")
+    if "project" in spec and not isinstance(spec["project"], str):
+        raise BoardError(f"rex-status-board: board {board!r}: todoist project must be a name")
+    if "projects" in spec and "exclude_projects" in spec:
+        raise BoardError(f"rex-status-board: board {board!r}: todoist takes projects or exclude_projects, not both")
+    return spec
+
+
+def board_path(p: str) -> Path:
+    """The board file's path with its directory resolved but the file itself not followed."""
+    raw = _expand(p)
+    return raw.parent.resolve() / raw.name
 
 
 def load_config(path: Path) -> Config:
@@ -158,21 +185,19 @@ def load_config(path: Path) -> Config:
     for name, b in (raw.get("boards") or {}).items():
         if not isinstance(b, dict) or not isinstance(b.get("path"), str):
             raise BoardError(f"rex-status-board: board {name!r} needs a path")
-        path_ = _expand(b["path"]).resolve()
+        path_ = board_path(b["path"])
         if path_ in paths:
             raise BoardError(f"rex-status-board: two boards write {path_}")
         paths.add(path_)
-        todoist = b.get("todoist")
-        if todoist is not None and not isinstance(todoist, dict):
-            raise BoardError(f"rex-status-board: board {name!r}: todoist must be an object")
+        todoist = check_todoist_spec(b.get("todoist"), name)
         boards[name] = BoardConfig(
             name=name,
             path=path_,
             title=str(b.get("title") or "Status board"),
-            status_only=_bool(b.get("status_only"), f"board {name!r} status_only", False),
+            status_only=_bool(b, "status_only", f"board {name!r} status_only", False),
             asks=tuple(_expand(p) for p in b.get("asks", [])),
             marker_dirs=tuple(_expand(p) for p in b.get("marker_dirs", [])),
-            todoist=todoist or None,
+            todoist=todoist,
             see_also=tuple(str(s) for s in b.get("see_also", [])),
         )
     if not boards:
@@ -200,8 +225,9 @@ def load_config(path: Path) -> Config:
             raise BoardError(f"rex-status-board: hosts {servers[server]!r} and {name!r} are the same Rex server")
         servers[server] = name
         status_only = boards[h["board"]].status_only
-        capture = _bool(h.get("capture"), f"host {name!r} capture", False)
-        hosts.append(HostConfig(name=name, board=h["board"], capture=capture and not status_only, server=server))
+        capture = _bool(h, "capture", f"host {name!r} capture", False)
+        hosts.append(HostConfig(name=name, board=h["board"], capture=capture and not status_only, server=server,
+                                restricted=status_only))
     if not hosts:
         raise BoardError("rex-status-board: config has no hosts")
     try:
@@ -248,12 +274,16 @@ def short_error(err: str) -> str:
 
 
 class Rex:
-    """Read-only Rex API calls for one server. Never starts a server."""
+    """Read-only Rex API calls for one server. Never starts a server.
 
-    def __init__(self, cfg: Config, server: str | None, deadline: float):
+    With quiet=True (status-only hosts) errors carry a fixed message, not Rex's
+    stderr, so nothing from that machine reaches a board or the log."""
+
+    def __init__(self, cfg: Config, server: str | None, deadline: float, quiet: bool = False):
         self.cfg = cfg
         self.server = server
         self.deadline = deadline   # time.monotonic() after which calls stop
+        self.quiet = quiet
 
     def call(self, method: str, params: dict[str, Any] | None = None) -> Any:
         left = self.deadline - time.monotonic()
@@ -268,7 +298,9 @@ class Rex:
             argv.append(json.dumps(params))
         r = run_cmd(argv, timeout + 5)
         if not r.ok:
-            raise BoardError(short_error(r.err))
+            if "timed out" in r.err:
+                raise BoardError(f"{method} timed out")
+            raise BoardError(f"{method} failed" if self.quiet else short_error(r.err))
         try:
             return json.loads(r.out)
         except json.JSONDecodeError:
@@ -293,6 +325,8 @@ class Tab:
     tab: str
     window_id: str
     block_id: str
+    host_id: str = ""              # Rex's id for the machine the block runs on
+    read_error: str | None = None  # its status couldn't be read
     pane_index: int = 1
     panes_in_tab: int = 1
     program: str = ""
@@ -387,13 +421,12 @@ def number_panes(tabs: list[Tab]) -> None:
 
 
 def collect_host(cfg: Config, h: HostConfig) -> HostResult:
-    """Every tab on one Rex server, through read-only API calls.
+    """Every tab on one Rex server, through read-only API calls. No screens yet.
 
     Calls made: server.version, session.list, session.view, and per block
     program_status. A block with no status gets `process` (only its foreground
-    program's name is kept). Capture hosts also get `format` of the live
-    screen. Nothing else."""
-    rex = Rex(cfg, h.server, time.monotonic() + cfg.host_budget_s)
+    program's name is kept). Nothing else."""
+    rex = Rex(cfg, h.server, time.monotonic() + cfg.host_budget_s, quiet=h.restricted)
     res = HostResult(h, [])
     try:
         try:
@@ -416,34 +449,92 @@ def collect_host(cfg: Config, h: HostConfig) -> HostResult:
             for layer in w.get("layers", []):
                 for b in layer.get("blocks", []):
                     t = Tab(machine=h.name, session=slabel, session_id=sid, tab=str(w.get("label") or "?"),
-                            window_id=str(w.get("window_id") or ""), block_id=str(b.get("block_id") or ""))
+                            window_id=str(w.get("window_id") or ""), block_id=str(b.get("block_id") or ""),
+                            host_id=str(b.get("host_id") or ""))
                     res.tabs.append(t)
-                    read_block(rex, h, t, res)
+                    read_status(rex, t)
     number_panes(res.tabs)
     return res
 
 
-def read_block(rex: Rex, h: HostConfig, t: Tab, res: HostResult) -> None:
+def read_status(rex: Rex, t: Tab) -> None:
     try:
         records = rex.block(t.session_id, t.block_id, "program_status").get("records", [])
     except BoardError as e:
-        if "budget" in str(e):
-            res.gaps.append(f"{t.where}: {e}")
-            return
-        records = []   # a block that isn't a terminal has no status
+        t.read_error = f"status not read: {e}"
+        return
     apply_status_records(t, records)
     if not t.program:
         with contextlib.suppress(BoardError):
             fg = rex.block(t.session_id, t.block_id, "process").get("foreground") or {}
             t.program = str(fg.get("name") or "").lstrip("-")
-    if h.capture:
-        try:
-            screen = rex.block(t.session_id, t.block_id, "format", {
-                "format": "text", "trim": True, "area": {"from": {"tag": "active", "x": 0, "y": 0}},
-            }).get("content") or ""
-            read_screen(t, screen)
-        except BoardError as e:
-            t.screen_error = str(e)
+
+
+def server_addresses(cfg: Config, server: str | None, labels: dict[str, list[str]]) -> set[str]:
+    """Every name and address a host setting can stand for: its label's endpoints, their hostnames and IPs."""
+    if server is None:
+        names = {"local", socket.gethostname().lower()}
+    else:
+        names = {server.lower()}
+        for endpoint in labels.get(server, []):
+            names.add(endpoint.lower())
+    out = set()
+    for n in names:
+        out.add(n)
+        host = (urlparse(n).hostname if "://" in n else n.split(":")[0]) or n
+        out.add(host.rstrip("."))
+        out.add(host.split(".")[0])
+        with contextlib.suppress(OSError, UnicodeError):
+            for info in socket.getaddrinfo(host, None):
+                out.add(str(info[4][0]))
+    return out
+
+
+def capture_screens(cfg: Config, results: list[HostResult], known_restricted: set[str], log: list[str]) -> set[str]:
+    """Read the live screen of every tab on capture hosts, except any that might be a status-only machine.
+
+    A capture host that is the same server as a status-only host (a label and
+    an address for one machine, say) gets no screen reads at all. A block whose
+    Rex host id belongs to a status-only machine, now or in an earlier run,
+    is skipped. Returns the status-only host ids seen, to remember."""
+    restricted_hosts = [r.host for r in results if r.host.restricted]
+    restricted_ids = set(known_restricted)
+    for r in results:
+        if r.host.restricted:
+            restricted_ids |= {t.host_id for t in r.tabs if t.host_id}
+    labels: dict[str, list[str]] = {}
+    if restricted_hosts:
+        with contextlib.suppress(BoardError):
+            for entry in Rex(cfg, None, time.monotonic() + cfg.timeout_s).call("hosts.list").get("hosts", []):
+                labels[str(entry.get("label"))] = [str(e) for e in entry.get("endpoints", [])]
+    restricted_addrs = set().union(*(server_addresses(cfg, h.server, labels) for h in restricted_hosts)) if restricted_hosts else set()
+
+    def capture(r: HostResult) -> None:
+        h = r.host
+        if not h.capture or r.offline:
+            return
+        if restricted_hosts and server_addresses(cfg, h.server, labels) & restricted_addrs:
+            r.gaps.append("screens not read: this may be the same Rex server as a status-only host")
+            log.append(f"{h.name}: capture refused: server matches a status-only host")
+            return
+        rex = Rex(cfg, h.server, time.monotonic() + cfg.host_budget_s)
+        for t in r.tabs:
+            if t.read_error or not t.session_id or not t.block_id:
+                continue
+            if restricted_hosts and (not t.host_id or t.host_id in restricted_ids):
+                t.screen_error = "skipped: runs on a status-only machine" if t.host_id else "skipped: no host id"
+                continue
+            try:
+                screen = rex.block(t.session_id, t.block_id, "format", {
+                    "format": "text", "trim": True, "area": {"from": {"tag": "active", "x": 0, "y": 0}},
+                }).get("content") or ""
+                read_screen(t, screen)
+            except BoardError as e:
+                t.screen_error = str(e)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(results))) as pool:
+        list(pool.map(capture, results))
+    return restricted_ids
 
 
 def collect_all(cfg: Config) -> list[HostResult]:
@@ -611,6 +702,9 @@ def read_asks(path: Path, tz: ZoneInfo, log: list[str]) -> list[Ask]:
             header = pending = None
             continue
         cells = split_row(line)
+        nxt = lines[n] if n < len(lines) else ""
+        if header is not None and nxt.lstrip().startswith("|") and is_separator(split_row(nxt)):
+            header = None   # this row heads another table glued on: the asks table ends here
         if pending is not None:
             header, pending = (pending, None) if is_separator(cells) else (None, None)
             continue
@@ -745,6 +839,9 @@ def ask_matches(a: Ask, t: Tab, default_machine: str) -> bool:
 
 def classify(t: Tab, cfg: Config, now: dt.datetime, asks: list[Ask], markers: list[Marker],
              open_tasks: set[str], task_mtime: dict[str, float], default_machine: str = "") -> None:
+    if t.read_error:
+        t.state, t.note = STATE_UNREAD, t.read_error
+        return
     my_asks = [a for a in asks if a.status == "open" and ask_matches(a, t, default_machine or t.machine.lower())]
     tid = tab_task_id(t)
     my_markers = [m for m in markers if tid and m.id == tid]
@@ -842,9 +939,16 @@ def todoist_open_tasks(cfg: Config, spec: dict[str, Any]) -> TodoistGroups | str
         names = {p["id"]: p["name"] for p in projects}
     except (json.JSONDecodeError, KeyError, TypeError, AttributeError):
         return "Todoist projects reply was not understood"
-    include = spec.get("projects") or ([spec["project"]] if spec.get("project") else None)
+    if "projects" in spec:
+        include: list[str] | None = list(spec["projects"])   # an empty list means none
+    elif "project" in spec:
+        include = [spec["project"]]
+    else:
+        include = None
     exclude = set(spec.get("exclude_projects") or [])
-    wanted = [pid for pid, n in names.items() if (n in include if include else n not in exclude)]
+    wanted = [pid for pid, n in names.items() if (n in include if include is not None else n not in exclude)]
+    if not wanted:
+        return []
     tasks: list[dict[str, Any]] = []
     cursor = None
     for _ in range(20):
@@ -1026,6 +1130,8 @@ def legend(cfg: Config) -> list[str]:
 
 
 def status_signal(t: Tab) -> str:
+    if t.read_error:
+        return STATE_UNREAD
     if t.rex_state == "error":
         return "**Error**"
     if t.rex_state == "blocked":
@@ -1041,13 +1147,14 @@ def render_status_only(cfg: Config, board: BoardConfig, results: list[HostResult
     tabs = [t for r in results for t in r.tabs]
     out = [f"# {board.title}", ""]
     out.append(f"Updated {fmt_et(now, tz)} ET · {machine_summary(results)}")
-    out.append("Rex status only: no screen content, titles or status messages are read from these tabs.")
+    out.append("Rex status only: screens and titles are never requested from these tabs. "
+               "Status messages and paths that Rex includes in its replies are discarded, never shown or kept.")
     out += list(board.see_also)
     out.append("")
     out.append("| Machine | Session › Tab | Status | Program | Since (ET) |")
     out.append("|---|---|---|---|---|")
     out += host_problem_rows(results, 5)
-    order = {"**Error**": 0, "**Waiting for input**": 0, STATE_WORKING: 1, STATE_IDLE: 2}
+    order = {"**Error**": 0, "**Waiting for input**": 0, STATE_WORKING: 1, STATE_UNREAD: 2, STATE_IDLE: 3}
     for t in sorted(tabs, key=lambda t: (order.get(status_signal(t), 3), t.machine, t.session, t.tab, t.pane_index)):
         program = t.program if t.program and t.program != "unknown" else "—"
         out.append(f"| {cell(t.machine)} | {cell(t.where, 80)} | {status_signal(t)} | {cell(program)} | {fmt_et(t.status_at, tz)} |")
@@ -1072,6 +1179,8 @@ def write_if_changed(path: Path, text: str) -> bool:
 
     Keeps an existing file's permissions; a new board is 0600."""
     mode = 0o600
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise OSError(f"{path} is a symlink or not a regular file; not writing through it")
     try:
         current = path.read_text()
         mode = stat.S_IMODE(path.stat().st_mode)
@@ -1140,6 +1249,8 @@ def run(cfg: Config, state_dir: Path, dry_run: bool) -> int:
         prev = {}
 
     results = collect_all(cfg)
+    known = set(prev.get("restricted_host_ids", [])) if isinstance(prev, dict) else set()
+    restricted_ids = capture_screens(cfg, results, known, log)
     tabs = [t for r in results for t in r.tabs]
     prev_tabs = prev.get("tabs", {}) if isinstance(prev, dict) and prev.get("v") == STATE_VERSION else {}
     tab_state = update_activity(tabs, prev_tabs, now)
@@ -1163,7 +1274,8 @@ def run(cfg: Config, state_dir: Path, dry_run: bool) -> int:
     state_dir.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".state.", dir=state_dir)
     with os.fdopen(fd, "w") as f:
-        json.dump({"v": STATE_VERSION, "last_run": now.isoformat(), "tabs": tab_state}, f, indent=1)
+        json.dump({"v": STATE_VERSION, "last_run": now.isoformat(), "tabs": tab_state,
+                   "restricted_host_ids": sorted(restricted_ids)}, f, indent=1)
     os.replace(tmp, state_dir / "state.json")
     per_host = " ".join(f"{r.host.name}={'offline' if r.offline else len(r.tabs)}{'(partial)' if r.gaps else ''}"
                         for r in results)

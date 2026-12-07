@@ -107,8 +107,9 @@ class ParseTests(unittest.TestCase):
               "| id | ask | from | default | deadline | status |\n"
               "|---|---|---|---|---|---|\n"
               "| P-2 | real | x | y | none | open |\n"
+              "| name | value |\n"
               "|---|---|\n"
-              "| P-3 | other table glued on | x | y | none | open |\n")
+              "| P-3 | other table glued on |\n")
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "_asks.md"
             p.write_text(md)
@@ -268,9 +269,13 @@ with open(os.environ["FAKE_LOG"], "a") as log:
     log.write(json.dumps({"bin": "rex", "server": server, "method": method, "block_method": params.get("method"),
                           "autostart_off": "--autostart=false" in args}) + "\n")
 srv = sc["servers"].get(server)
+if isinstance(srv, str):
+    srv = sc["servers"][srv]          # an alias for another server
 if srv is None or srv.get("offline"):
-    print("dial tcp: connection refused", file=sys.stderr); sys.exit(1)
-if method == "server.version":
+    print((srv or {}).get("err", "dial tcp: connection refused"), file=sys.stderr); sys.exit(1)
+if method == "hosts.list":
+    print(json.dumps({"hosts": [{"label": k, "endpoints": v} for k, v in sc.get("hosts_list", {}).items()]}))
+elif method == "server.version":
     print(json.dumps({"version": "test"}))
 elif method == "session.list":
     print(json.dumps({"sessions": [{"session_id": s["id"], "label": s["label"]} for s in srv["sessions"]]}))
@@ -279,10 +284,13 @@ elif method == "session.view":
     if s.get("view_fails"):
         print("session went away", file=sys.stderr); sys.exit(1)
     print(json.dumps({"windows": [{"window_id": w["id"], "label": w["label"],
-                                   "layers": [{"blocks": [{"block_id": b} for b in w["blocks"]]}]} for w in s["windows"]]}))
+                                   "layers": [{"blocks": [{"block_id": b, "host_id": srv["blocks"][b].get("host_id", srv["host_id"])}
+                                               for b in w["blocks"]]}]} for w in s["windows"]]}))
 elif method == "block.method":
     b = srv["blocks"][params["block_id"]]
     m = params["method"]
+    if m == "program_status" and b.get("status_fails"):
+        print("private detail from the machine", file=sys.stderr); sys.exit(1)
     if m == "program_status":
         print(json.dumps({"records": b.get("records", [])}))
     elif m == "format":
@@ -320,9 +328,9 @@ def rec(state, at=None, kind=None, msg="secret msg"):
     return r
 
 
-def server(sessions):
-    """sessions: {label: {tab: (block_id, block)}}"""
-    out = {"sessions": [], "blocks": {}}
+def server(sessions, host_id):
+    """sessions: {label: {tab: (block_id, block)}}; every block runs on host_id."""
+    out = {"sessions": [], "blocks": {}, "host_id": host_id}
     for si, (slabel, tabs) in enumerate(sessions.items()):
         windows = []
         for wi, (tlabel, blocks) in enumerate(tabs.items()):
@@ -355,18 +363,18 @@ class RunTests(unittest.TestCase):
         (markers / "68h.BLOCKED").write_text("68h BLOCKED: needs a key\n")
         old = NOW - dt.timedelta(hours=5)
         self.scenario = {"servers": {
-            "local": server({"lane-a": {
+            "local": server(host_id="hid-hermes", sessions={"lane-a": {
                 "Task A": [("b-task", {"records": [rec("working")], "screen": PI_WORKING})],
                 "PM": [("b-ask", {"records": [rec("done", old)], "screen": PI_SCREEN})],
                 "68h fix": [("b-68h", {"records": [rec("done")], "screen": PI_WORKING})],
                 "lane": [("b-sh", {"process": "zsh", "screen": "root@h | 20:33:34 >\n"})],
             }}),
-            "fw-label": server({"acct": {
+            "fw-label": server(host_id="hid-work", sessions={"acct": {
                 "PM": [("fw-1", {"records": [rec("working")], "screen": PI_SCREEN})],
                 "notes": [("fw-2", {"records": [rec("idle")], "screen": PI_SCREEN}),
                           ("fw-3", {"process": "leaf", "screen": PI_SCREEN})],
             }}),
-            "https://mac.example": server({"personal": {
+            "https://mac.example": server(host_id="hid-mac", sessions={"personal": {
                 "site": [("bm", {"records": [rec("working")], "screen": PI_WORKING})],
             }}),
         }}
@@ -513,6 +521,79 @@ class RunTests(unittest.TestCase):
             self.assertIn(msg, r.stderr)
         self.config.write_text(json.dumps({**good, "hosts": [{"name": "x", "board": "a"}]}))
         self.assertEqual(self.run_board("--check-config").returncode, 0)
+
+
+    def board_calls(self, server, block_method=None):
+        return [c for c in self.calls() if c["bin"] == "rex" and c["server"] == server
+                and (block_method is None or c.get("block_method") == block_method)]
+
+    def test_capture_refused_for_an_alias_of_a_status_only_host(self):
+        cfg = json.loads(self.config.read_text())
+        cfg["hosts"][1]["server"] = "https://work.example"      # "mac" is really the status-only machine
+        self.config.write_text(json.dumps(cfg))
+        self.scenario["servers"]["https://work.example"] = "fw-label"
+        self.scenario["hosts_list"] = {"fw-label": ["https://work.example"]}
+        self.write_scenario()
+        self.assertEqual(self.run_board().returncode, 0)
+        self.assertFalse(self.board_calls("https://work.example", "format"))
+        self.assertIn("same Rex server as a status-only host", (self.vault / "_board.md").read_text())
+
+    def test_blocks_on_a_status_only_machine_are_not_captured(self):
+        # A block on the main host that actually runs on the status-only machine.
+        self.scenario["servers"]["local"]["blocks"]["b-task"]["host_id"] = "hid-work"
+        self.write_scenario()
+        self.assertEqual(self.run_board().returncode, 0)
+        local_formats = self.board_calls("local", "format")
+        self.assertTrue(local_formats)
+        self.assertNotIn("Done. The PR is open.", [l for l in (self.vault / "_board.md").read_text().splitlines() if "Task A" in l][0])
+        state = json.loads((self.state / "state.json").read_text())
+        self.assertEqual(state["restricted_host_ids"], ["hid-work"])
+        # Remembered: even with the status-only host offline, the block stays uncaptured.
+        self.scenario["servers"]["fw-label"]["offline"] = True
+        self.write_scenario()
+        self.log.unlink()
+        self.assertEqual(self.run_board().returncode, 0)
+        self.assertEqual(len(self.board_calls("local", "format")), 3)   # the other three local blocks
+
+    def test_status_only_errors_are_generic(self):
+        self.scenario["servers"]["fw-label"]["offline"] = True
+        self.scenario["servers"]["fw-label"]["err"] = "secret detail from the work machine"
+        self.scenario["servers"]["local"]["blocks"]["b-task"]["status_fails"] = True
+        self.write_scenario()
+        self.assertEqual(self.run_board().returncode, 0)
+        other = (self.vault / "_board-other.md").read_text()
+        self.assertRegex(other, r"\| other \| — \| offline \| server.version failed \|")
+        self.assertNotIn("secret", other + (self.state / "board.log").read_text())
+        # A status read that fails is "not read", not Idle.
+        self.assertRegex((self.vault / "_board.md").read_text(), r"\| lane-a › Task A \| not read \| status not read")
+
+    def test_empty_todoist_allowlist_lists_nothing(self):
+        cfg = json.loads(self.config.read_text())
+        cfg["boards"]["main"]["todoist"] = {"projects": []}
+        self.config.write_text(json.dumps(cfg))
+        self.assertEqual(self.run_board().returncode, 0)
+        main = (self.vault / "_board.md").read_text()
+        self.assertIn("No open tasks.", main)
+        self.assertNotIn("Call the bank", main)
+
+    def test_board_symlink_is_refused(self):
+        target = self.d / "outside.md"
+        target.write_text("keep me\n")
+        self.vault.mkdir(exist_ok=True)
+        (self.vault / "_board.md").symlink_to(target)
+        r = self.run_board()
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(target.read_text(), "keep me\n")
+        self.assertIn("symlink", (self.state / "board.log").read_text())
+
+    def test_null_privacy_flags_are_rejected(self):
+        for board_extra, host_extra in (({"status_only": None}, {}), ({}, {"capture": None})):
+            cfg = {"boards": {"a": {"path": str(self.d / "a.md"), **board_extra}},
+                   "hosts": [{"name": "x", "board": "a", **host_extra}]}
+            self.config.write_text(json.dumps(cfg))
+            r = self.run_board("--check-config")
+            self.assertEqual(r.returncode, 1, cfg)
+            self.assertIn("true or false", r.stderr)
 
 
 def stat_mode(p):
