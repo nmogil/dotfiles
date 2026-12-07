@@ -198,7 +198,8 @@ class ParseTests(unittest.TestCase):
 
 def cfg_for(stall_hours=2.0):
     return rsb.Config(hosts=(), boards={}, timezone=ET, stall_hours=stall_hours, handoff_context_pct=70,
-                      rex_bin="rex", todoist_bin="todoist", systemctl_bin="systemctl", timeout_s=5, host_budget_s=60)
+                      rex_bin="rex", todoist_bin="todoist", systemctl_bin="systemctl", timeout_s=5, host_budget_s=60,
+                      retry_sleep_s=0)
 
 
 def tab(**kw):
@@ -343,7 +344,7 @@ with open(os.environ["FAKE_LOG"], "a") as log:
     log.write(json.dumps({"bin": "systemctl", "args": args}) + "\n")
 assert "list-timers" in args, args
 sc = json.load(open(os.environ["FAKE_SCENARIO"]))
-now = int(time.time() * 1_000_000)
+now = sc["now_us"]   # fixed per test, so a minute boundary between runs can't change the note
 timers = sc.get("user_timers" if "--user" in args else "timers", [])
 print(json.dumps([{"unit": u, "next": (now + int(h * 3600e6)) if h is not None else None} for u, h in timers]))
 """
@@ -412,7 +413,7 @@ class RunTests(unittest.TestCase):
         old = NOW - dt.timedelta(hours=5)
         (markers / "62h-watch-TASK.md").write_text("task\n")
         os.utime(markers / "62h-watch-TASK.md", (old.timestamp(), old.timestamp()))
-        self.scenario = {"timers": [["lane-62h-watch.timer", 15], ["lane-68h-x.timer", 2], ["lane-voice-drift.timer", 1],
+        self.scenario = {"now_us": int(NOW.timestamp() * 1_000_000), "timers": [["lane-62h-watch.timer", 15], ["lane-68h-x.timer", 2], ["lane-voice-drift.timer", 1],
                                     ["lane-99-done.timer", None]],
                          "user_timers": [], "servers": {
             "local": server(host_id="aaaa-1111", sessions={"lane-a": {
@@ -435,7 +436,7 @@ class RunTests(unittest.TestCase):
         self.config = d / "config.json"
         self.config.write_text(json.dumps({
             "rex_bin": str(bin_dir / "rex"), "todoist_bin": str(bin_dir / "todoist"),
-            "systemctl_bin": str(bin_dir / "systemctl"), "timeout_s": 5,
+            "systemctl_bin": str(bin_dir / "systemctl"), "timeout_s": 5, "retry_sleep_s": 0,
             "boards": {
                 "main": {"path": str(self.vault / "_board.md"), "title": "Board",
                          "asks": [str(self.vault / "lane-a" / "_asks.md"), str(self.vault / "lane-b" / "_asks.md")],
@@ -588,7 +589,7 @@ class RunTests(unittest.TestCase):
             ({"hosts": [{"name": "x", "board": "a"}, {"name": "x", "server": "s", "board": "a"}]}, "used twice"),
             ({"hosts": [{"name": "x", "board": "a"}, {"name": "y", "server": "local", "board": "b"}]}, "same Rex server"),
             ({"hosts": [{"name": "x", "board": "a", "capture": "yes"}]}, "true or false"),
-            ({"hosts": [{"name": "x", "board": "a"}], "boards": {"a": {"path": "/tmp/same.md"}, "b": {"path": "/tmp/same.md"}}},
+            ({"hosts": [{"name": "x", "board": "a"}], "boards": {"a": {"path": str(self.d / "same.md")}, "b": {"path": str(self.d / "same.md")}}},
              "two boards"),
             ({"hosts": [{"name": "x", "board": "a"}],
               "boards": {"a": {"path": str(self.d / "a.md"), "todoist": {"project": "A", "exclude_projects": ["B"]}}}},

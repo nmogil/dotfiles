@@ -141,6 +141,7 @@ class Config:
     systemctl_bin: str
     timeout_s: float
     host_budget_s: float
+    retry_sleep_s: float = 2.0
 
 
 def _expand(p: str) -> Path:
@@ -273,6 +274,7 @@ def load_config(path: Path) -> Config:
         systemctl_bin=str(raw.get("systemctl_bin", "systemctl")),
         timeout_s=float(raw.get("timeout_s", 15)),
         host_budget_s=float(raw.get("host_budget_s", 120)),
+        retry_sleep_s=float(raw.get("retry_sleep_s", 2)),
     )
 
 
@@ -462,7 +464,7 @@ def collect_host(cfg: Config, h: HostConfig) -> HostResult:
         try:
             rex.call("server.version")
         except BoardError:
-            time.sleep(2)   # one retry: a dropped connection or a busy machine
+            time.sleep(cfg.retry_sleep_s)   # one retry: a dropped connection or a busy machine
             rex.call("server.version")
         sessions = rex.call("session.list").get("sessions", [])
     except BoardError as e:
