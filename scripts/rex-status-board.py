@@ -69,7 +69,6 @@ DEFAULT_STATE_DIR = Path.home() / ".local/state/board"
 LOG_MAX_BYTES = 1_000_000
 STATE_KEEP_DAYS = 7
 MARKER_READ_BYTES = 4096
-SCREEN_MAX_CHARS = 400_000   # the tail of a tab's text that is read
 STATE_VERSION = 2   # bump when the screen hash changes, so old hashes aren't read as changes
 
 STATE_BLOCKED = "Blocked"
@@ -520,10 +519,13 @@ def capture_screens(cfg: Config, results: list[HostResult]) -> None:
                 t.screen_error = "skipped: not the pinned host"
                 continue
             try:
-                # The whole terminal text: Pi redraws in place, so its scrollback
-                # is small and holds the rest of a long last message.
-                screen = rex.block(t.session_id, t.block_id, "format", {"format": "text", "trim": True}).get("content") or ""
-                read_screen(t, screen[-SCREEN_MAX_CHARS:])
+                # The live screen only: bounded by the terminal's size. Pi draws on
+                # the alternate screen, so it has no scrollback; what's on the
+                # live screen is all Rex holds of its last message anyway.
+                screen = rex.block(t.session_id, t.block_id, "format", {
+                    "format": "text", "trim": True, "area": {"from": {"tag": "active", "x": 0, "y": 0}},
+                }).get("content") or ""
+                read_screen(t, screen)
             except BoardError as e:
                 t.screen_error = str(e)
         if skipped:
@@ -882,7 +884,7 @@ def armed_timers(cfg: Config, now: dt.datetime, log: list[str]) -> dict[str, lis
     """Armed systemd timers on this machine (system and user), by the task id in their unit name.
 
     A unit name counts for task 62h when "62h" is one of its dash-separated
-    words (pennie-62h-launchpad-cutover-watch.timer). Read-only."""
+    words (lane-12h-nightly-check.timer). Read-only."""
     by_task: dict[str, list[Timer]] = {}
     for scope in ([], ["--user"]):
         r = run_cmd([cfg.systemctl_bin, *scope, "list-timers", "--all", "--output=json", "--no-pager"], cfg.timeout_s)
@@ -1218,7 +1220,7 @@ def legend(cfg: Config) -> list[str]:
         "- **Blocked**: Rex reports an error, an open `<task>.BLOCKED` marker matches the tab, or its last message starts with BLOCKED.",
         "- **Waiting on Noah**: Rex shows a question, permission or sign-in prompt, an open ask in a lane `_asks.md` is from this tab, an open `<task>.WAITING` marker matches it, or its whole last message (as far as it is on screen) asks a question or asks you to do something (\"tell me\", \"let me know once\", \"you need to\", \"open question for Noah\", \"want me to\"…).",
         "- **Working**: Rex reports working, or subagents are working.",
-        "- **Scheduled**: an armed systemd timer on this machine has the tab's task id in its name (`pennie-62h-….timer`), or an open `<task>.SCHEDULED` marker matches it. Wins over Stalled.",
+        "- **Scheduled**: an armed systemd timer on this machine has the tab's task id in its name (`lane-12h-….timer`), or an open `<task>.SCHEDULED` marker matches it. Wins over Stalled.",
         f"- **Stalled**: working, or holding an open task (`<task>-…-TASK.md` with no `<task>.DONE`), with no change for {cfg.stall_hours:g} hours, and nothing scheduled.",
         f"- **Idle**: anything else. **Handoff due**: context above {cfg.handoff_context_pct:g}%.",
         "- Last activity is the latest of Rex's last status change, the last screen change this board saw, and the task's files. Generated every 15 minutes by `rex-status-board` (no model calls); edits here are overwritten.",

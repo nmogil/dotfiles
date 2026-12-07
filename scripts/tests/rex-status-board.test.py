@@ -183,10 +183,10 @@ class ParseTests(unittest.TestCase):
 
     def test_find_ask(self):
         for msg, want in [
-            ("Reply done and tell me whether Organizations was already on.", "Reply done"),
-            ("Checked it.\n\nLet me know once Noah restores nmogil's access on the team.", "Let me know once"),
+            ("Reply done and tell me whether the setting was already on.", "Reply done"),
+            ("Checked it.\n\nLet me know once Noah restores my access on the team.", "Let me know once"),
             ("Tell me once the Mac has restarted. I'll check which panes came back.", "Tell me once"),
-            ("Open question for Noah: should pm-inbox go on the workstream PMs too (Eavesly)? Until then, no.", "Open question"),
+            ("Open question for Noah: should the inbox go on the other PMs too (team B)? Until then, no.", "Open question"),
             ("All four PRs merged and deployed. Nothing else is open.", None),
         ]:
             got = rsb.find_ask(msg)
@@ -407,8 +407,8 @@ class RunTests(unittest.TestCase):
         old = NOW - dt.timedelta(hours=5)
         (markers / "62h-watch-TASK.md").write_text("task\n")
         os.utime(markers / "62h-watch-TASK.md", (old.timestamp(), old.timestamp()))
-        self.scenario = {"timers": [["pennie-62h-watch.timer", 15], ["pennie-68h-x.timer", 2], ["pennie-voice-drift.timer", 1],
-                                    ["pennie-99-done.timer", None]],
+        self.scenario = {"timers": [["lane-62h-watch.timer", 15], ["lane-68h-x.timer", 2], ["lane-voice-drift.timer", 1],
+                                    ["lane-99-done.timer", None]],
                          "user_timers": [], "servers": {
             "local": server(host_id="aaaa-1111", sessions={"lane-a": {
                 "Task A": [("b-task", {"records": [rec("working")], "screen": PI_WORKING})],
@@ -497,7 +497,7 @@ class RunTests(unittest.TestCase):
         self.assertIn("changed=[main,other]", (self.state / "board.log").read_text())
         self.assertRegex(main, r"Checked \w+ \d+ \d+:\d\d [AP]M ET \(every 15 min\) · content last changed \w+ \d+")
         # Armed timer for the 68h task, but the tab is Blocked: Blocked wins. The Scheduled tab:
-        self.assertRegex(main, r"\| hermes \| lane-a › 62h watch \| Scheduled \| timer pennie-62h-watch.timer fires ")
+        self.assertRegex(main, r"\| hermes \| lane-a › 62h watch \| Scheduled \| timer lane-62h-watch.timer fires ")
         # New boards are private.
         self.assertEqual(stat_mode(self.vault / "_board.md"), 0o600)
 

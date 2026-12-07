@@ -61,9 +61,10 @@ are errors.
   status record gets `process`, and only its foreground program's name is
   kept. Every call passes `--autostart=false`, so a run never starts a Rex
   server; hosts are read in parallel, each within `host_budget_s`.
-- **Screens** (capture hosts only). One `format` read of each tab's text
-  (Pi redraws in place, so this is a few KB; at most the last 400,000
-  characters are read). From Pi's footer it takes the model, effort and
+- **Screens** (capture hosts only). One `format` read of each tab's live
+  screen, so the size is bounded by the terminal. Pi draws on the alternate
+  screen and has no scrollback: its live screen is everything Rex holds of
+  the conversation. From Pi's footer it takes the model, effort and
   context %. From the text above it, the agent's whole last message as far
   as it is on screen: upwards from the footer to the message's `•` line,
   stopping at a tool box. A tool box or spinner below the text means the
@@ -101,7 +102,7 @@ start a local Rex server when none is running.
 | Blocked | Rex reports `error`; an open `<task>.BLOCKED` matches the tab; or its last message starts with `BLOCKED` |
 | Waiting on Noah | Rex reports `blocked` (question, permission, sign-in); an open ask's `from` is this tab; an open `<task>.WAITING` matches it; or, while the agent isn't working, its whole last message asks something: a sentence ending in `?`, or a request such as "tell me", "let me know", "reply", "you need to", "please", "want me to", "should I", "open question for Noah", "decisions for you", "I'll wait for your…". The note shows the last such sentence |
 | Working | Rex reports `working`, or subagents do |
-| Scheduled | not waiting, blocked or actively working, and an armed systemd timer on this machine has the tab's task id as a word in its unit name (`pennie-62h-launchpad-cutover-watch.timer` for `62h …`), or an open `<task>.SCHEDULED` marker matches the tab. The note says which timer fires when |
+| Scheduled | not waiting, blocked or actively working, and an armed systemd timer on this machine has the tab's task id as a word in its unit name (`lane-12h-nightly-check.timer` for `12h …`), or an open `<task>.SCHEDULED` marker matches the tab. The note says which timer fires when |
 | Stalled | working, or holding an open task, with no change for `stall_hours`, and nothing scheduled |
 | Idle | anything else |
 | not read | Rex's status for the tab couldn't be read this run |
@@ -109,7 +110,7 @@ start a local Rex server when none is running.
 **Handoff due** is added to the state when context is above
 `handoff_context_pct`.
 
-A tab matches a task when its label starts with the task id (`68h Launchpad
+A tab matches a task when its label starts with the task id (`68h Deploy
 fix` is task `68h`). A marker is open until a `<task>.DONE` at least as new
 exists. Open markers with no matching tab are listed under the asks. A task
 is open while `<task>-…-TASK.md` has no `<task>.DONE`.
