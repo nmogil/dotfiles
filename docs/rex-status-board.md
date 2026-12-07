@@ -25,7 +25,7 @@ $EDITOR ~/.config/rex-status-board/config.json   # hosts, board paths, asks file
 `--apply` checks the config with the script itself (`--check-config`), copies
 the script to `~/.local/bin/rex-status-board` and the units from
 `templates/rex-status-board/` to `~/.config/systemd/user/`, runs the service
-once, and enables `rex-status-board.timer` only if that run succeeded. It
+once (a restart, so a run already in progress with older code is replaced), and enables `rex-status-board.timer` only if that run succeeded. It
 never writes the config and never disables, stops or edits another unit.
 Re-run it after pulling a new version.
 
@@ -61,11 +61,19 @@ are errors.
   status record gets `process`, and only its foreground program's name is
   kept. Every call passes `--autostart=false`, so a run never starts a Rex
   server; hosts are read in parallel, each within `host_budget_s`.
-- **Screens** (capture hosts only). One `format` read of the live screen per
-  tab (not the scrollback). From Pi's footer it takes the model, effort and
-  context %; from the text above it, the last paragraph. Shell tabs and
-  other programs only contribute a change hash.
-- **Files.** Lane `_asks.md` tables, wait/blocked/done markers and task files.
+- **Screens** (capture hosts only). One `format` read of each tab's text
+  (Pi redraws in place, so this is a few KB; at most the last 400,000
+  characters are read). From Pi's footer it takes the model, effort and
+  context %. From the text above it, the agent's whole last message as far
+  as it is on screen: upwards from the footer to the message's `•` line,
+  stopping at a tool box. A tool box or spinner below the text means the
+  agent is mid-turn, so there is no message yet. Pi's startup warnings
+  ("Warning: MCP servers need attention") are dropped. Shell tabs and other
+  programs only contribute a change hash.
+- **Files.** Lane `_asks.md` tables, wait/blocked/done/scheduled markers and
+  task files.
+- **Timers.** `systemctl list-timers --all --output=json`, system and user, on
+  the machine the board runs on (read-only).
 
 Status-only hosts get no `format`, `title` or other content call. Rex has no
 narrower status call: the `program_status` reply also carries the program's
@@ -91,9 +99,10 @@ start a local Rex server when none is running.
 | State | When |
 |---|---|
 | Blocked | Rex reports `error`; an open `<task>.BLOCKED` matches the tab; or its last message starts with `BLOCKED` |
-| Waiting on Noah | Rex reports `blocked` (question, permission, sign-in); an open ask's `from` is this tab; an open `<task>.WAITING` matches it; or the last message ends on a question while the agent isn't working |
+| Waiting on Noah | Rex reports `blocked` (question, permission, sign-in); an open ask's `from` is this tab; an open `<task>.WAITING` matches it; or, while the agent isn't working, its whole last message asks something: a sentence ending in `?`, or a request such as "tell me", "let me know", "reply", "you need to", "please", "want me to", "should I", "open question for Noah", "decisions for you", "I'll wait for your…". The note shows the last such sentence |
 | Working | Rex reports `working`, or subagents do |
-| Stalled | working, or holding an open task, with no change for `stall_hours` |
+| Scheduled | not waiting, blocked or actively working, and an armed systemd timer on this machine has the tab's task id as a word in its unit name (`pennie-62h-launchpad-cutover-watch.timer` for `62h …`), or an open `<task>.SCHEDULED` marker matches the tab. The note says which timer fires when |
+| Stalled | working, or holding an open task, with no change for `stall_hours`, and nothing scheduled |
 | Idle | anything else |
 | not read | Rex's status for the tab couldn't be read this run |
 
@@ -128,20 +137,27 @@ The format is a Markdown table, one row per ask:
   `Tue Dec 8 5 PM`, `2026-12-08 17:00`) or `none`.
 - `status` starts with `open`, `answered`, `defaulted` or `dropped`.
 
-Rows that break the format still show, as open, with a ⚠ and a line in the
-log. Past-deadline asks are flagged. The board never edits these files.
+Rows that break the format still show, with **needs format** in their status
+column, a count in the "Open asks" heading, and a line in the log.
+Past-deadline asks are flagged. The board never edits these files.
+
+A task that is waiting on a timer it armed itself (not on systemd) can say so
+with a `<task>.SCHEDULED` marker next to its task file; its first line is
+shown as the note, and a `<task>.DONE` at least as new closes it.
 
 ## Writes, logs and state
 
-- A board is written to a temp file and renamed into place, and only when the
-  file on disk says something different (ignoring the "Updated" line). An
+- A board is written to a temp file and renamed into place on every run. Its
+  "Checked" line always moves, so a stale "Checked" time means the timer
+  stopped; "content last changed" only moves when something else on the board
+  changed (kept in the state file). The log records which boards changed. An
   existing board keeps its permissions; a new one is `0600`. A board path
   that is a symlink or not a regular file, or whose directory goes through a
   symlink, is refused, not followed. The directory is opened one path
-  component at a time without following symlinks, and the read, temp file
-  and rename all go through it.
+  component at a time without following symlinks, and the temp file and
+  rename go through it.
 - One line per run in `~/.local/state/board/board.log` (rotated at 1 MB):
-  duration, tabs per host or `offline`, boards written or unchanged; then any
+  duration, tabs per host or `offline`, boards whose content changed; then any
   warnings. `journalctl --user -u rex-status-board` has the unit's side.
 - `~/.local/state/board/state.json` keeps the screen hashes.
 - An unreachable host shows as one `offline` row, and a session that couldn't

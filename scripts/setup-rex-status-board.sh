@@ -87,7 +87,7 @@ for pair in "${FILES[@]}"; do
   say "  installed $dst"
 done
 "$SYSTEMCTL" --user daemon-reload
-"$SYSTEMCTL" --user start rex-status-board.service \
+"$SYSTEMCTL" --user restart rex-status-board.service \
   || die "first run failed, timer not enabled; see journalctl --user -u rex-status-board and ~/.local/state/board/board.log"
 "$SYSTEMCTL" --user enable --now rex-status-board.timer
 say "rex-status-board: first run done; timer enabled (log: ~/.local/state/board/board.log)"

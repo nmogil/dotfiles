@@ -147,7 +147,8 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(t.model, "claude-opus-5-5")
         self.assertEqual(t.effort, "high")
         self.assertAlmostEqual(t.context_pct, 74.2)
-        self.assertTrue(t.ends_on_question)
+        self.assertTrue(t.asks_noah)
+        self.assertEqual(t.ask_text, "Want me to merge it once CI is green?")
         self.assertEqual(t.last_line, "Want me to merge it once CI is green?")
         # The footer (tokens, cwd) changing must not count as activity.
         t2 = rsb.Tab(machine="h", session="s", session_id="x", tab="t", window_id="w", block_id="b", program="pi")
@@ -157,17 +158,47 @@ class ParseTests(unittest.TestCase):
     def test_read_screen_skips_tool_boxes_and_shells(self):
         t = rsb.Tab(machine="h", session="s", session_id="x", tab="t", window_id="w", block_id="b", program="pi")
         rsb.read_screen(t, PI_WORKING)
-        self.assertEqual(t.last_line, "Done. The PR is open.")
-        self.assertFalse(t.ends_on_question)
+        self.assertIsNone(t.last_line)          # a tool box below the text: mid-turn, no message yet
+        self.assertFalse(t.asks_noah)
         sh = rsb.Tab(machine="h", session="s", session_id="x", tab="t", window_id="w", block_id="b", program="zsh")
         rsb.read_screen(sh, "root@host | 20:33:34 > ls?\n")
         self.assertIsNone(sh.last_line)
-        self.assertFalse(sh.ends_on_question)
+        self.assertFalse(sh.asks_noah)
+
+    def test_whole_last_message_is_read(self):
+        """The ask can sit in any paragraph of the last message, not only the last line."""
+        screen = (" ┌──────\n │ ➔ Bash ✓\n └──────\n"
+                  " •  Thinking · wrapping up\n"
+                  "    The PR body says it doesn't deploy.\n"
+                  "    Before Thu Dec 10, 7:00 AM PT you need to:\n"
+                  "    1. Run cd worker && npm run deploy.\n\n"
+                  "    I didn't deploy, merge or touch secrets.\n\n"
+                  "  Warning: MCP servers need attention:\n    sentry: needs sign-in\n  Run /mcp to fix.\n"
+                  + PI_SCREEN[PI_SCREEN.index(" ───"):])
+        t = rsb.Tab(machine="h", session="s", session_id="x", tab="t", window_id="w", block_id="b", program="pi")
+        rsb.read_screen(t, screen)
+        self.assertTrue(t.asks_noah)
+        self.assertTrue(t.ask_text.startswith("Before Thu Dec 10, 7:00 AM PT you need to: 1. Run cd worker"), t.ask_text)
+        self.assertEqual(t.last_line, "I didn't deploy, merge or touch secrets.")   # startup warning dropped
+
+    def test_find_ask(self):
+        for msg, want in [
+            ("Reply done and tell me whether Organizations was already on.", "Reply done"),
+            ("Checked it.\n\nLet me know once Noah restores nmogil's access on the team.", "Let me know once"),
+            ("Tell me once the Mac has restarted. I'll check which panes came back.", "Tell me once"),
+            ("Open question for Noah: should pm-inbox go on the workstream PMs too (Eavesly)? Until then, no.", "Open question"),
+            ("All four PRs merged and deployed. Nothing else is open.", None),
+        ]:
+            got = rsb.find_ask(msg)
+            if want is None:
+                self.assertIsNone(got, msg)
+            else:
+                self.assertTrue(got and got.startswith(want), (msg, got))
 
 
 def cfg_for(stall_hours=2.0):
     return rsb.Config(hosts=(), boards={}, timezone=ET, stall_hours=stall_hours, handoff_context_pct=70,
-                      rex_bin="rex", todoist_bin="todoist", timeout_s=5, host_budget_s=60)
+                      rex_bin="rex", todoist_bin="todoist", systemctl_bin="systemctl", timeout_s=5, host_budget_s=60)
 
 
 def tab(**kw):
@@ -198,10 +229,10 @@ class ClassifyTests(unittest.TestCase):
         self.assertEqual(self.classify(tab(), asks=[self.ask("lane-a › Task A")]).state, rsb.STATE_WAITING)
         self.assertEqual(self.classify(tab(), asks=[self.ask("lane-a › Task A", "answered")]).state, rsb.STATE_IDLE)
         self.assertEqual(self.classify(tab(tab="59 drop anon"), markers=[self.marker("59", "WAITING")]).state, rsb.STATE_WAITING)
-        t = self.classify(tab(ends_on_question=True, last_line="Merge it?"))
+        t = self.classify(tab(asks_noah=True, ask_text="Merge it?", last_line="Merge it?"))
         self.assertEqual((t.state, t.note), (rsb.STATE_WAITING, "Merge it?"))
         # A question on screen while the agent is still working is not a wait.
-        self.assertEqual(self.classify(tab(rex_state="working", ends_on_question=True, last_activity=NOW)).state, rsb.STATE_WORKING)
+        self.assertEqual(self.classify(tab(rex_state="working", asks_noah=True, last_activity=NOW)).state, rsb.STATE_WORKING)
 
     def test_ask_machine_prefix(self):
         mac_ask = self.ask("mac:lane-a › Task A")
@@ -305,6 +336,18 @@ else:
     print("unknown method " + method, file=sys.stderr); sys.exit(1)
 """
 
+FAKE_SYSTEMCTL = r"""#!/usr/bin/env python3
+import json, os, sys, time
+args = sys.argv[1:]
+with open(os.environ["FAKE_LOG"], "a") as log:
+    log.write(json.dumps({"bin": "systemctl", "args": args}) + "\n")
+assert "list-timers" in args, args
+sc = json.load(open(os.environ["FAKE_SCENARIO"]))
+now = int(time.time() * 1_000_000)
+timers = sc.get("user_timers" if "--user" in args else "timers", [])
+print(json.dumps([{"unit": u, "next": (now + int(h * 3600e6)) if h is not None else None} for u, h in timers]))
+"""
+
 FAKE_TODOIST = r"""#!/usr/bin/env python3
 import json, os, sys
 args = sys.argv[1:]
@@ -350,7 +393,7 @@ class RunTests(unittest.TestCase):
         self.d = d
         bin_dir = d / "bin"
         bin_dir.mkdir()
-        for name, src in (("rex", FAKE_REX), ("todoist", FAKE_TODOIST)):
+        for name, src in (("rex", FAKE_REX), ("todoist", FAKE_TODOIST), ("systemctl", FAKE_SYSTEMCTL)):
             p = bin_dir / name
             p.write_text(src)
             p.chmod(0o755)
@@ -362,12 +405,17 @@ class RunTests(unittest.TestCase):
         markers.mkdir(parents=True)
         (markers / "68h.BLOCKED").write_text("68h BLOCKED: needs a key\n")
         old = NOW - dt.timedelta(hours=5)
-        self.scenario = {"servers": {
+        (markers / "62h-watch-TASK.md").write_text("task\n")
+        os.utime(markers / "62h-watch-TASK.md", (old.timestamp(), old.timestamp()))
+        self.scenario = {"timers": [["pennie-62h-watch.timer", 15], ["pennie-68h-x.timer", 2], ["pennie-voice-drift.timer", 1],
+                                    ["pennie-99-done.timer", None]],
+                         "user_timers": [], "servers": {
             "local": server(host_id="aaaa-1111", sessions={"lane-a": {
                 "Task A": [("b-task", {"records": [rec("working")], "screen": PI_WORKING})],
                 "PM": [("b-ask", {"records": [rec("done", old)], "screen": PI_SCREEN})],
                 "68h fix": [("b-68h", {"records": [rec("done")], "screen": PI_WORKING})],
                 "lane": [("b-sh", {"process": "zsh", "screen": "root@h | 20:33:34 >\n"})],
+                "62h watch": [("b-62h", {"records": [rec("done", old)], "screen": PI_WORKING})],
             }}),
             "fw-label": server(host_id="bbbb-3333", sessions={"acct": {
                 "PM": [("fw-1", {"records": [rec("working")], "screen": PI_SCREEN})],
@@ -381,7 +429,8 @@ class RunTests(unittest.TestCase):
         self.write_scenario()
         self.config = d / "config.json"
         self.config.write_text(json.dumps({
-            "rex_bin": str(bin_dir / "rex"), "todoist_bin": str(bin_dir / "todoist"), "timeout_s": 5,
+            "rex_bin": str(bin_dir / "rex"), "todoist_bin": str(bin_dir / "todoist"),
+            "systemctl_bin": str(bin_dir / "systemctl"), "timeout_s": 5,
             "boards": {
                 "main": {"path": str(self.vault / "_board.md"), "title": "Board",
                          "asks": [str(self.vault / "lane-a" / "_asks.md"), str(self.vault / "lane-b" / "_asks.md")],
@@ -416,7 +465,7 @@ class RunTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         main = (self.vault / "_board.md").read_text()
         other = (self.vault / "_board-other.md").read_text()
-        self.assertIn("## Open asks (3)", main)                     # P-001, P-002, P-003; not the answered one
+        self.assertIn("## Open asks (3, 1 need format)", main)                     # P-001, P-002, P-003; not the answered one
         self.assertIn("**(past: default applies)**", main)        # P-003
         self.assertRegex(main, r"\| hermes \| lane-a › Task A \| \*\*Waiting on Noah\*\* \| ask P-001")
         self.assertRegex(main, r"\| hermes \| lane-a › PM \| \*\*Waiting on Noah\*\* · Handoff due \| ask P-003")
@@ -445,29 +494,50 @@ class RunTests(unittest.TestCase):
         self.assertFalse([c for c in calls if c.get("block_method") == "title"])
         # Todoist: read-only commands only.
         self.assertEqual({c["args"][0] for c in calls if c["bin"] == "todoist"}, {"projects", "list"})
-        self.assertIn("wrote=[main,other]", (self.state / "board.log").read_text())
+        self.assertIn("changed=[main,other]", (self.state / "board.log").read_text())
+        self.assertRegex(main, r"Checked \w+ \d+ \d+:\d\d [AP]M ET \(every 15 min\) · content last changed \w+ \d+")
+        # Armed timer for the 68h task, but the tab is Blocked: Blocked wins. The Scheduled tab:
+        self.assertRegex(main, r"\| hermes \| lane-a › 62h watch \| Scheduled \| timer pennie-62h-watch.timer fires ")
         # New boards are private.
         self.assertEqual(stat_mode(self.vault / "_board.md"), 0o600)
 
-    def test_second_run_writes_nothing_and_keeps_mode(self):
+    def test_every_run_updates_the_checked_time_and_keeps_mode(self):
         self.assertEqual(self.run_board().returncode, 0)
         p = self.vault / "_board.md"
         os.chmod(p, 0o640)
-        before = p.read_text()
+        first = p.read_text()
+        changed_line = [l for l in first.splitlines() if l.startswith("Checked ")][0].split("content last changed ")[1]
         os.utime(p, ns=(1, 1))
-        (self.state / "state.json").unlink()                    # losing state must not force a rewrite
         self.assertEqual(self.run_board().returncode, 0)
-        self.assertEqual(p.stat().st_mtime_ns, 1, "unchanged board was rewritten")
+        self.assertNotEqual(p.stat().st_mtime_ns, 1, "the Checked time must be written every run")
+        second = p.read_text()
+        self.assertIn("content last changed " + changed_line, second)   # content didn't change
         runs = [l for l in (self.state / "board.log").read_text().splitlines() if " run " in l]
-        self.assertIn("unchanged=[main,other]", runs[-1])
-        # A real change is written, keeping the file's mode.
+        self.assertIn("changed=[] unchanged=[main,other]", runs[-1])
+        self.assertEqual(stat_mode(p), 0o640)
+        # A real change moves "content last changed".
         self.scenario["servers"]["local"]["blocks"]["b-task"]["records"] = [rec("error")]
         self.write_scenario()
         self.assertEqual(self.run_board().returncode, 0)
-        self.assertNotEqual(p.stat().st_mtime_ns, 1)
         self.assertRegex(p.read_text(), r"lane-a › Task A \| \*\*Blocked\*\*")
-        self.assertNotEqual(before, p.read_text())
-        self.assertEqual(stat_mode(p), 0o640)
+        runs = [l for l in (self.state / "board.log").read_text().splitlines() if " run " in l]
+        self.assertIn("changed=[main]", runs[-1])
+
+    def test_asks_out_of_format_are_flagged(self):
+        r = self.run_board()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        main = (self.vault / "_board.md").read_text()
+        self.assertIn("## Open asks (3, 1 need format)", main)
+        self.assertRegex(main, r"\| P-002 \|.*\| \*\*needs format\*\* \(waiting on a vendor\) \|")
+
+    def test_scheduled_marker(self):
+        (self.d / "streams" / "lane-a" / "pm-1" / "70.SCHEDULED").write_text("70 SCHEDULED: wakes Tue 9 AM ET\n")
+        (self.d / "streams" / "lane-a" / "pm-1" / "70-x-TASK.md").write_text("task\n")
+        self.scenario["servers"]["local"] = server(host_id="aaaa-1111", sessions={"lane-a": {
+            "70 wait": [("b-70", {"records": [rec("done", NOW - dt.timedelta(hours=5))], "screen": PI_WORKING})]}})
+        self.write_scenario()
+        self.assertEqual(self.run_board().returncode, 0)
+        self.assertRegex((self.vault / "_board.md").read_text(), r"\| lane-a › 70 wait \| Scheduled \| 70\.SCHEDULED: 70 SCHEDULED: wakes Tue")
 
     def test_offline_and_partial_hosts(self):
         self.scenario["servers"]["https://mac.example"]["offline"] = True
@@ -480,7 +550,7 @@ class RunTests(unittest.TestCase):
         main = (self.vault / "_board.md").read_text()
         self.assertRegex(main, r"\| mac \| — \| offline \| server.version failed")
         self.assertRegex(main, r"\| hermes \| — \| not read \| session gone: session.view failed")
-        self.assertIn("hermes 4 tabs (partial)", main)
+        self.assertIn("hermes 5 tabs (partial)", main)
         self.assertIn("lane-a › Task A", main)                    # hermes still listed
         self.assertRegex((self.vault / "_board-other.md").read_text(), r"\| other \| — \| offline \|")
 
@@ -551,7 +621,7 @@ class RunTests(unittest.TestCase):
         self.scenario["servers"]["fw-label"]["offline"] = True     # identity doesn't depend on seeing it
         self.write_scenario()
         self.assertEqual(self.run_board().returncode, 0)
-        self.assertEqual(len(self.board_calls("local", "format")), 3)   # the other three local blocks
+        self.assertEqual(len(self.board_calls("local", "format")), 4)   # the other four local blocks
         task_row = [l for l in (self.vault / "_board.md").read_text().splitlines() if "Task A" in l and l.startswith("| hermes")][0]
         self.assertNotIn("Done. The PR is open.", task_row)
 
@@ -639,13 +709,13 @@ class RunTests(unittest.TestCase):
         base = self.d / "vault2"
         (base / "sub").mkdir(parents=True)
         board = base / "sub" / "b.md"
-        self.assertTrue(rsb.write_if_changed(board, "x\n"))
+        rsb.write_board(board, "x\n")
         # Swap an ancestor for a symlink after the config was checked.
         (base / "sub" / "b.md").unlink()
         (base / "sub").rmdir()
         (base / "sub").symlink_to(outside / "sub")
         with self.assertRaises(OSError):
-            rsb.write_if_changed(board, "y\n")
+            rsb.write_board(board, "y\n")
         self.assertFalse((outside / "sub" / "b.md").exists())
 
     def test_null_privacy_flags_are_rejected(self):

@@ -69,16 +69,19 @@ DEFAULT_STATE_DIR = Path.home() / ".local/state/board"
 LOG_MAX_BYTES = 1_000_000
 STATE_KEEP_DAYS = 7
 MARKER_READ_BYTES = 4096
+SCREEN_MAX_CHARS = 400_000   # the tail of a tab's text that is read
 STATE_VERSION = 2   # bump when the screen hash changes, so old hashes aren't read as changes
 
 STATE_BLOCKED = "Blocked"
 STATE_WAITING = "Waiting on Noah"
 STATE_WORKING = "Working"
 STATE_STALLED = "Stalled"
+STATE_SCHEDULED = "Scheduled"
 STATE_IDLE = "Idle"
 STATE_OFFLINE = "offline"
 STATE_UNREAD = "not read"
-STATE_ORDER = {STATE_BLOCKED: 0, STATE_WAITING: 1, STATE_STALLED: 2, STATE_WORKING: 3, STATE_UNREAD: 4, STATE_IDLE: 5}
+STATE_ORDER = {STATE_BLOCKED: 0, STATE_WAITING: 1, STATE_STALLED: 2, STATE_WORKING: 3, STATE_SCHEDULED: 4,
+               STATE_UNREAD: 5, STATE_IDLE: 6}
 
 ASK_STATUSES = ("open", "answered", "defaulted", "dropped")
 TASK_ID_RE = re.compile(r"^([0-9]{1,3}[a-z]?)\b", re.IGNORECASE)
@@ -90,7 +93,8 @@ PI_FOOTER_RE = re.compile(
 )
 EDITOR_TOP_RE = re.compile(r"^\s?▄{20,}\s*$")
 AGENT_PROGRAMS = ("pi", "claude", "codex", "opencode", "gemini", "amp", "aider")
-STARTUP_NOISE = ("Warning: MCP servers need attention", "Run /mcp to fix")
+# Paragraphs Pi prints at startup, after the transcript it resumed.
+STARTUP_NOISE = ("Warning:", "Run /mcp to fix")
 BOX_CHARS = "│┌└┐┘├┤─━▄▀•●○◌◷✎➔"
 SPINNER_START = ("○", "◌", "◷", "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 
@@ -135,6 +139,7 @@ class Config:
     handoff_context_pct: float
     rex_bin: str
     todoist_bin: str
+    systemctl_bin: str
     timeout_s: float
     host_budget_s: float
 
@@ -257,6 +262,7 @@ def load_config(path: Path) -> Config:
         handoff_context_pct=float(raw.get("handoff_context_pct", 70)),
         rex_bin=str(raw.get("rex_bin", "rex")),
         todoist_bin=str(raw.get("todoist_bin", "todoist")),
+        systemctl_bin=str(raw.get("systemctl_bin", "systemctl")),
         timeout_s=float(raw.get("timeout_s", 15)),
         host_budget_s=float(raw.get("host_budget_s", 120)),
     )
@@ -352,8 +358,10 @@ class Tab:
     model: str | None = None
     effort: str | None = None
     context_pct: float | None = None
-    last_line: str | None = None
-    ends_on_question: bool = False
+    last_line: str | None = None   # the message's last paragraph
+    message: str | None = None     # the whole last message, as far as it is on screen
+    asks_noah: bool = False        # the message asks the reader a question or for something
+    ask_text: str | None = None    # from the sentence that asks
     says_blocked: bool = False
     screen_hash: str | None = None
     screen_error: str | None = None
@@ -512,10 +520,10 @@ def capture_screens(cfg: Config, results: list[HostResult]) -> None:
                 t.screen_error = "skipped: not the pinned host"
                 continue
             try:
-                screen = rex.block(t.session_id, t.block_id, "format", {
-                    "format": "text", "trim": True, "area": {"from": {"tag": "active", "x": 0, "y": 0}},
-                }).get("content") or ""
-                read_screen(t, screen)
+                # The whole terminal text: Pi redraws in place, so its scrollback
+                # is small and holds the rest of a long last message.
+                screen = rex.block(t.session_id, t.block_id, "format", {"format": "text", "trim": True}).get("content") or ""
+                read_screen(t, screen[-SCREEN_MAX_CHARS:])
             except BoardError as e:
                 t.screen_error = str(e)
         if skipped:
@@ -569,26 +577,79 @@ def read_screen(t: Tab, screen: str) -> None:
     t.screen_hash = hashlib.sha256("\n".join(stable).encode()).hexdigest()[:16]
     if not (t.model is not None or t.program.lower() in AGENT_PROGRAMS):
         return  # a shell or another program: its screen is not a message
-    para: list[str] = []
+    message = "\n\n".join(p for p in last_message(body).split("\n\n") if not p.startswith(STARTUP_NOISE))
+    if not message:
+        return
+    t.message = message
+    paragraphs = [p for p in message.split("\n\n") if p.strip()]
+    t.last_line = " ".join(paragraphs[-1].split()) if paragraphs else None
+    t.says_blocked = bool(re.match(r"^\W*BLOCKED\b", message))
+    ask = find_ask(message)
+    if ask:
+        t.asks_noah, t.ask_text = True, ask
+
+
+def last_message(body: list[str]) -> str:
+    """The agent's last message as far as it is on screen, paragraphs separated by blank lines.
+
+    Pi starts an assistant message with a "•" line in column 1 and indents its
+    text (tables included) by four; tool boxes and turn rules sit in column 1.
+    Read upwards from the footer to the message's "•" line (a "• Thinking"
+    line is not part of the message) or to a column-1 box. A tool box or
+    spinner below any text means the agent is mid-turn: no message."""
+    out: list[str] = []
     for raw in reversed(body):
-        s = raw.strip()
-        if not s:
-            if para:
+        s = raw.rstrip()
+        st = s.strip()
+        if not st:
+            out.append("")
+            continue
+        lead = len(s) - len(s.lstrip())
+        if st.startswith(SPINNER_START):
+            if any(x for x in out):
                 break
             continue
-        if s[0] in "│┌└├─━▄▀" or s.startswith(SPINNER_START):
-            if para:
-                break
-            continue
-        para.append(clean_line(raw))
-    para.reverse()
-    text = " ".join(p for p in para if p)
-    if any(text.startswith(n) for n in STARTUP_NOISE):
-        text = ""
-    if text:
-        t.last_line = text
-        t.ends_on_question = text.rstrip(" *_`)\"'”").endswith("?")
-        t.says_blocked = bool(re.match(r"^\W*BLOCKED\b", para[0]))
+        if lead <= 1 and st[0] in "┌│└├─━":
+            break
+        if st.startswith("•"):
+            rest = st.lstrip("•").strip()
+            if not rest.startswith("Thinking"):
+                out.append(rest)
+            break
+        out.append(clean_line(raw))
+    out.reverse()
+    text = "\n".join(out).strip()
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    # Pi wraps long lines; join wrapped lines within a paragraph.
+    return "\n\n".join(" ".join(p.split()) for p in text.split("\n\n") if p.strip())
+
+
+# A request to the person reading, anywhere in the last message.
+ASK_RE = re.compile(
+    r"\b(?:let me know|tell me|reply\b|you(?:'ll| will)? need to|you have to|you should|please\b|"
+    r"can you|could you|would you|do you want|want me to|should i\b|shall i\b|your call|up to you|over to you|"
+    r"decisions? for (?:you|noah)|questions? for (?:you|noah)|open question|waiting (?:on|for) (?:you|noah)|"
+    r"needs? (?:you|noah|your)\b|noah (?:needs|should|must|has) to|"
+    r"when you(?:'ve| have)? (?:done|finished|restarted|confirmed|approved)|i'?ll wait for (?:you|your))",
+    re.IGNORECASE)
+QUESTION_RE = re.compile(r"\?(?=[\s)\]\"'”*_`]|$)")
+
+
+def find_ask(message: str) -> str | None:
+    """The sentence where the message asks the reader something, or None.
+
+    A question mark ending a sentence, or a request ("tell me", "you need to",
+    "let me know once", "Open question for Noah", "Want me to") counts. Asks
+    usually close a message, so the last one is returned, from the start of
+    its sentence, for the note."""
+    hits = [m.start() for rx in (ASK_RE, QUESTION_RE) for m in rx.finditer(message)]
+    if not hits:
+        return None
+    pos = max(hits)
+    # Back up to the start of that sentence or paragraph.
+    start = max(message.rfind("\n\n", 0, pos) + 2 if "\n\n" in message[:pos] else 0,
+                max((m.end() for m in re.finditer(r"[.!?]\s+(?=[A-Z0-9])", message[:pos])), default=0))
+    return " ".join(message[start:].split())
 
 
 # ---------------------------------------------------------------------------
@@ -746,7 +807,7 @@ def norm_where(s: str) -> str:
 @dataclasses.dataclass
 class Marker:
     id: str
-    kind: str          # WAITING or BLOCKED
+    kind: str          # WAITING, BLOCKED or SCHEDULED
     path: Path
     first_line: str
     at: dt.datetime
@@ -795,7 +856,7 @@ def scan_markers(dirs: Iterable[Path]) -> tuple[list[Marker], set[str], dict[str
                             files[e.name] = st
             done = {n[:-5].lower(): st.st_mtime for n, st in files.items() if n.endswith(".DONE")}
             for n, st in files.items():
-                m = re.match(r"^(.+)\.(WAITING|BLOCKED)$", n)
+                m = re.match(r"^(.+)\.(WAITING|BLOCKED|SCHEDULED)$", n)
                 if m:
                     mid = m.group(1).lower()
                     if not (mid in done and done[mid] >= st.st_mtime):
@@ -809,6 +870,43 @@ def scan_markers(dirs: Iterable[Path]) -> tuple[list[Marker], set[str], dict[str
                     tid = m.group(1).lower()
                     task_mtime[tid] = max(task_mtime.get(tid, 0.0), st.st_mtime)
     return markers, open_tasks, task_mtime
+
+
+@dataclasses.dataclass
+class Timer:
+    unit: str
+    next_at: dt.datetime
+
+
+def armed_timers(cfg: Config, now: dt.datetime, log: list[str]) -> dict[str, list[Timer]]:
+    """Armed systemd timers on this machine (system and user), by the task id in their unit name.
+
+    A unit name counts for task 62h when "62h" is one of its dash-separated
+    words (pennie-62h-launchpad-cutover-watch.timer). Read-only."""
+    by_task: dict[str, list[Timer]] = {}
+    for scope in ([], ["--user"]):
+        r = run_cmd([cfg.systemctl_bin, *scope, "list-timers", "--all", "--output=json", "--no-pager"], cfg.timeout_s)
+        if not r.ok:
+            log.append(f"systemctl {' '.join(scope)} list-timers failed")
+            continue
+        try:
+            timers = json.loads(r.out)
+        except json.JSONDecodeError:
+            log.append("systemctl list-timers: reply was not JSON")
+            continue
+        for x in timers:
+            unit, nxt = str(x.get("unit") or ""), x.get("next")
+            if not isinstance(nxt, (int, float)) or nxt <= 0:
+                continue
+            next_at = dt.datetime.fromtimestamp(nxt / 1_000_000, dt.timezone.utc)
+            if next_at <= now:
+                continue
+            for word in re.split(r"[-_.@]", unit.removesuffix(".timer").lower()):
+                if re.fullmatch(r"[0-9]{1,3}[a-z]?", word):
+                    by_task.setdefault(word, []).append(Timer(unit, next_at))
+    for v in by_task.values():
+        v.sort(key=lambda x: x.next_at)
+    return by_task
 
 
 def tab_task_id(t: Tab) -> str | None:
@@ -826,7 +924,8 @@ def ask_matches(a: Ask, t: Tab, default_machine: str) -> bool:
 
 
 def classify(t: Tab, cfg: Config, now: dt.datetime, asks: list[Ask], markers: list[Marker],
-             open_tasks: set[str], task_mtime: dict[str, float], default_machine: str = "") -> None:
+             open_tasks: set[str], task_mtime: dict[str, float], default_machine: str = "",
+             timers: dict[str, list[Timer]] | None = None) -> None:
     if t.read_error:
         t.state, t.note = STATE_UNREAD, t.read_error
         return
@@ -845,6 +944,8 @@ def classify(t: Tab, cfg: Config, now: dt.datetime, asks: list[Ask], markers: li
 
     blocked_marker = next((m for m in my_markers if m.kind == "BLOCKED"), None)
     waiting_marker = next((m for m in my_markers if m.kind == "WAITING"), None)
+    scheduled_marker = next((m for m in my_markers if m.kind == "SCHEDULED"), None)
+    my_timers = (timers or {}).get(tid or "", [])
     if t.rex_state == "error":
         t.state, t.note = STATE_BLOCKED, "Rex reports an error"
     elif blocked_marker:
@@ -859,13 +960,19 @@ def classify(t: Tab, cfg: Config, now: dt.datetime, asks: list[Ask], markers: li
         t.state, t.note = STATE_WAITING, f"ask {a.id}: {a.ask}"
     elif waiting_marker:
         t.state, t.note = STATE_WAITING, f"{waiting_marker.path.name}: {waiting_marker.first_line}"
-    elif t.ends_on_question and not working:
-        t.state, t.note = STATE_WAITING, t.last_line or ""
-    elif working and stale:
-        t.state, t.note = STATE_STALLED, f"working, no change for {fmt_duration(idle_for)}"
-    elif working:
+    elif t.asks_noah and not working:
+        t.state, t.note = STATE_WAITING, t.ask_text or t.last_line or ""
+    elif working and not stale:
         t.state = STATE_WORKING
         t.note = f"{t.children_working} subagent(s) working" if t.children_working and t.rex_state != "working" else (t.last_line or "")
+    elif my_timers:
+        nxt = my_timers[0]
+        more = f" (+{len(my_timers) - 1} more)" if len(my_timers) > 1 else ""
+        t.state, t.note = STATE_SCHEDULED, f"timer {nxt.unit} fires {fmt_et(nxt.next_at, cfg.timezone)} ET{more}"
+    elif scheduled_marker:
+        t.state, t.note = STATE_SCHEDULED, f"{scheduled_marker.path.name}: {scheduled_marker.first_line}"
+    elif working:
+        t.state, t.note = STATE_STALLED, f"working, no change for {fmt_duration(idle_for)}"
     elif tid in open_tasks and stale:
         t.state, t.note = STATE_STALLED, f"task {tid} open, no change for {fmt_duration(idle_for)}"
     else:
@@ -1030,14 +1137,16 @@ def render_main(cfg: Config, board: BoardConfig, results: list[HostResult], asks
     for t in tabs:
         counts[t.state] = counts.get(t.state, 0) + 1
     handoffs = sum(1 for t in tabs if t.handoff_due)
-    out.append(f"Updated {fmt_et(now, tz)} ET · {machine_summary(results)}")
-    summary = [f"{counts.get(s, 0)} {s}" for s in (STATE_WAITING, STATE_BLOCKED, STATE_STALLED, STATE_WORKING, STATE_IDLE)]
+    out.append(checked_line(now, tz, machine_summary(results)))
+    summary = [f"{counts.get(s, 0)} {s}" for s in (STATE_WAITING, STATE_BLOCKED, STATE_STALLED, STATE_WORKING,
+                                                   STATE_SCHEDULED, STATE_IDLE)]
     out.append(f"{' · '.join(summary)} · {handoffs} Handoff due")
     out += list(board.see_also)
     out.append("")
 
     open_asks = [a for a in asks if a.status == "open"]
-    out.append(f"## Open asks ({len(open_asks)})")
+    off = sum(1 for a in open_asks if not a.in_format)
+    out.append(f"## Open asks ({len(open_asks)}{f', {off} need format' if off else ''})")
     out.append("")
     if open_asks:
         out.append("| Lane | ID | Ask | From | Default if no answer | Deadline (ET) | Status |")
@@ -1045,14 +1154,13 @@ def render_main(cfg: Config, board: BoardConfig, results: list[HostResult], asks
         never = dt.datetime.max.replace(tzinfo=dt.timezone.utc)
         for a in sorted(open_asks, key=lambda a: (a.deadline_at or never, a.lane, a.id)):
             deadline = cell(a.deadline or "none") + (" **(past: default applies)**" if a.overdue else "")
-            status = cell(a.status_text) + ("" if a.in_format else " ⚠")
+            status = cell(a.status_text) if a.in_format else f"**needs format** ({cell(a.status_text) or 'no status'})"
             out.append(f"| {cell(a.lane)} | {cell(a.id)} | {cell(a.ask, 200)} | {cell(a.from_)} | {cell(a.default)} | {deadline} | {status} |")
-        off = sum(1 for a in open_asks if not a.in_format)
         if off:
             out.append("")
-            out.append(f"⚠ {off} ask(s) don't follow the `_asks.md` format in the lane `_rules.md` "
+            out.append(f"**needs format**: {off} row(s) don't follow the `_asks.md` format in the lane `_rules.md` "
                        "(status must start with open, answered, defaulted or dropped; deadline must be a date). "
-                       "They are shown as open.")
+                       "The lane PM should fix them; until then they're listed here so nothing is lost.")
     else:
         out.append("None. PMs add asks to their lane's `_asks.md`.")
     if orphan_markers:
@@ -1108,9 +1216,10 @@ def legend(cfg: Config) -> list[str]:
         "## How states are read",
         "",
         "- **Blocked**: Rex reports an error, an open `<task>.BLOCKED` marker matches the tab, or its last message starts with BLOCKED.",
-        "- **Waiting on Noah**: Rex shows a question, permission or sign-in prompt, an open ask in a lane `_asks.md` is from this tab, an open `<task>.WAITING` marker matches it, or its last message ends on a question.",
+        "- **Waiting on Noah**: Rex shows a question, permission or sign-in prompt, an open ask in a lane `_asks.md` is from this tab, an open `<task>.WAITING` marker matches it, or its whole last message (as far as it is on screen) asks a question or asks you to do something (\"tell me\", \"let me know once\", \"you need to\", \"open question for Noah\", \"want me to\"…).",
         "- **Working**: Rex reports working, or subagents are working.",
-        f"- **Stalled**: working, or holding an open task (`<task>-…-TASK.md` with no `<task>.DONE`), with no change for {cfg.stall_hours:g} hours.",
+        "- **Scheduled**: an armed systemd timer on this machine has the tab's task id in its name (`pennie-62h-….timer`), or an open `<task>.SCHEDULED` marker matches it. Wins over Stalled.",
+        f"- **Stalled**: working, or holding an open task (`<task>-…-TASK.md` with no `<task>.DONE`), with no change for {cfg.stall_hours:g} hours, and nothing scheduled.",
         f"- **Idle**: anything else. **Handoff due**: context above {cfg.handoff_context_pct:g}%.",
         "- Last activity is the latest of Rex's last status change, the last screen change this board saw, and the task's files. Generated every 15 minutes by `rex-status-board` (no model calls); edits here are overwritten.",
         "",
@@ -1134,7 +1243,7 @@ def render_status_only(cfg: Config, board: BoardConfig, results: list[HostResult
     tz = cfg.timezone
     tabs = [t for r in results for t in r.tabs]
     out = [f"# {board.title}", ""]
-    out.append(f"Updated {fmt_et(now, tz)} ET · {machine_summary(results)}")
+    out.append(checked_line(now, tz, machine_summary(results)))
     out.append("Rex status only: screens and titles are never requested from these tabs. "
                "Status messages and paths that Rex includes in its replies are discarded, never shown or kept.")
     out += list(board.see_also)
@@ -1156,9 +1265,17 @@ def render_status_only(cfg: Config, board: BoardConfig, results: list[HostResult
 # Writing
 
 
+CHANGED_PLACEHOLDER = "@@CHANGED@@"
+
+
+def checked_line(now: dt.datetime, tz: ZoneInfo, machines: str) -> str:
+    """The board's time line. Rewritten every run, so a stopped timer shows as an old "Checked" time."""
+    return f"Checked {fmt_et(now, tz)} ET (every 15 min) · content last changed {CHANGED_PLACEHOLDER} ET · {machines}"
+
+
 def content_key(text: str) -> str:
-    """Hash of a board without its "Updated" line, so a run with no change writes nothing."""
-    body = "\n".join(l for l in text.splitlines() if not l.startswith("Updated "))
+    """Hash of a board without its time line: tells a content change from a routine check."""
+    body = "\n".join(l for l in text.splitlines() if not l.startswith(("Checked ", "Updated ")))
     return hashlib.sha256(body.encode()).hexdigest()
 
 
@@ -1187,8 +1304,8 @@ def open_dir_nofollow(directory: Path) -> int:
     return fd
 
 
-def write_if_changed(path: Path, text: str) -> bool:
-    """Atomic write (temp file + rename) unless the file already says the same, ignoring its time line.
+def write_board(path: Path, text: str) -> None:
+    """Atomic write (temp file + rename), every run: the "Checked" time always moves.
 
     The directory is opened component by component without following any
     symlink, and the read, the temp file and the rename all go through that
@@ -1206,10 +1323,6 @@ def write_if_changed(path: Path, text: str) -> bool:
             if not stat.S_ISREG(st.st_mode):
                 raise OSError(f"{path} is a symlink or not a regular file; not writing through it")
             mode = stat.S_IMODE(st.st_mode)
-            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
-            with os.fdopen(fd, "r", errors="replace") as f:
-                if content_key(f.read()) == content_key(text):
-                    return False
         tmp = f".{name}.{os.getpid()}.{int(time.time() * 1000)}.tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
         try:
@@ -1224,7 +1337,6 @@ def write_if_changed(path: Path, text: str) -> bool:
                 os.unlink(tmp, dir_fd=dfd)
             raise
         os.fsync(dfd)
-        return True
     finally:
         os.close(dfd)
 
@@ -1253,9 +1365,13 @@ def build_boards(cfg: Config, results: list[HostResult], now: dt.datetime, log: 
         asks = [a for p in board.asks for a in read_asks(p, cfg.timezone, log)]
         markers, open_tasks, task_mtime = scan_markers(board.marker_dirs)
         default_machine = mine[0].host.name.lower() if mine else ""
+        # Timers are this machine's: they apply to the board's local host only.
+        local = next((r.host.name.lower() for r in mine if r.host.server is None), "")
+        timers = armed_timers(cfg, now, log) if local else {}
         tabs = [t for r in mine for t in r.tabs]
         for t in tabs:
-            classify(t, cfg, now, asks, markers, open_tasks, task_mtime, default_machine)
+            classify(t, cfg, now, asks, markers, open_tasks, task_mtime, default_machine,
+                     timers if t.machine.lower() == local else {})
         matched = {tab_task_id(t) for t in tabs}
         orphans = [m for m in markers if m.id not in matched]
         todo = todoist_open_tasks(cfg, board.todoist) if board.todoist else None
@@ -1280,6 +1396,19 @@ def run(cfg: Config, state_dir: Path, dry_run: bool) -> int:
     tab_state = update_activity(tabs, prev_tabs, now)
     texts = build_boards(cfg, results, now, log)
 
+    prev_boards = prev.get("boards", {}) if isinstance(prev, dict) and isinstance(prev.get("boards"), dict) else {}
+    board_state: dict[str, Any] = {}
+    changed: list[str] = []
+    for name, text in list(texts.items()):
+        key = content_key(text)
+        p = prev_boards.get(name) or {}
+        changed_at = parse_time(p.get("changed_at")) if p.get("key") == key else None
+        if changed_at is None:
+            changed_at = now
+            changed.append(name)
+        board_state[name] = {"key": key, "changed_at": changed_at.isoformat()}
+        texts[name] = text.replace(CHANGED_PLACEHOLDER, fmt_et(changed_at, cfg.timezone), 1)
+
     if dry_run:
         for text in texts.values():
             sys.stdout.write(text + "\n")
@@ -1288,22 +1417,22 @@ def run(cfg: Config, state_dir: Path, dry_run: bool) -> int:
         return 0
 
     exit_code = 0
-    written, unchanged = [], []
     for name, text in texts.items():
         try:
-            (written if write_if_changed(cfg.boards[name].path, text) else unchanged).append(name)
+            write_board(cfg.boards[name].path, text)
         except OSError as e:
             log.append(f"board {name}: write failed: {e}")
+            board_state[name] = prev_boards.get(name, {})
             exit_code = 1
     state_dir.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".state.", dir=state_dir)
     with os.fdopen(fd, "w") as f:
-        json.dump({"v": STATE_VERSION, "last_run": now.isoformat(), "tabs": tab_state}, f, indent=1)
+        json.dump({"v": STATE_VERSION, "last_run": now.isoformat(), "tabs": tab_state, "boards": board_state}, f, indent=1)
     os.replace(tmp, state_dir / "state.json")
     per_host = " ".join(f"{r.host.name}={'offline' if r.offline else len(r.tabs)}{'(partial)' if r.gaps else ''}"
                         for r in results)
     lines = [f"{stamp} run {time.monotonic() - started:.1f}s {per_host} "
-             f"wrote=[{','.join(written)}] unchanged=[{','.join(unchanged)}]"]
+             f"changed=[{','.join(changed)}] unchanged=[{','.join(n for n in texts if n not in changed)}]"]
     for r in results:
         if r.offline:
             lines.append(f"{stamp}   {r.host.name} offline: {r.offline}")
@@ -1321,7 +1450,8 @@ def print_host_ids(config_path: Path) -> int:
         print(f"rex-status-board: can't read {config_path}: {e}", file=sys.stderr)
         return 1
     cfg = Config(hosts=(), boards={}, timezone=ZoneInfo("UTC"), stall_hours=2, handoff_context_pct=70,
-                 rex_bin=str(raw.get("rex_bin", "rex")), todoist_bin="todoist", timeout_s=15, host_budget_s=60)
+                 rex_bin=str(raw.get("rex_bin", "rex")), todoist_bin="todoist", systemctl_bin="systemctl",
+                 timeout_s=15, host_budget_s=60)
     for h in raw.get("hosts") or []:
         server = h.get("server", h.get("rexboard_host"))
         server = None if server in (None, "", "local") else server

@@ -17,7 +17,7 @@ echo "$*" >> "$STUB_LOG"
 case "$*" in
   "--user is-enabled rex-status-board.timer") [ -f "$STUB_ENABLED" ] && echo enabled || { echo not-found; exit 1; } ;;
   "--user enable --now rex-status-board.timer") touch "$STUB_ENABLED" ;;
-  "--user start rex-status-board.service") [ -z "${STUB_FAIL_START:-}" ] || exit 1 ;;
+  "--user restart rex-status-board.service") [ -z "${STUB_FAIL_START:-}" ] || exit 1 ;;
 esac
 STUB
 chmod +x "$T/bin/systemctl"
@@ -47,8 +47,8 @@ cmp -s "$ROOT/scripts/rex-status-board.py" "$HOME/.local/bin/rex-status-board" |
 [ -x "$HOME/.local/bin/rex-status-board" ] || fail "script not executable"
 cmp -s "$ROOT/templates/rex-status-board/rex-status-board.timer" "$XDG_CONFIG_HOME/systemd/user/rex-status-board.timer" || fail "timer not installed"
 grep -qx -- "--user enable --now rex-status-board.timer" "$STUB_LOG" || fail "timer not enabled"
-grep -qx -- "--user start rex-status-board.service" "$STUB_LOG" || fail "no first run"
-if grep -E -- "(disable|stop|mask|restart) " "$STUB_LOG"; then fail "touched other unit state"; fi
+grep -qx -- "--user restart rex-status-board.service" "$STUB_LOG" || fail "no first run"
+if grep -E -- "(disable|stop|mask) " "$STUB_LOG" || grep -E -- "restart " "$STUB_LOG" | grep -v -x -- "--user restart rex-status-board.service"; then fail "touched other unit state"; fi
 bash "$SETUP" --check >/dev/null || fail "--check after install"
 echo "# local edit" >> "$HOME/.local/bin/rex-status-board"
 set +e; bash "$SETUP" --check >/dev/null; rc=$?; set -e
