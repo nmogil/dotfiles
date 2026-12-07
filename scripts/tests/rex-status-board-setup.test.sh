@@ -4,7 +4,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SETUP="$ROOT/scripts/setup-rex-status-board.sh"
-T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
+T="$(cd "$(mktemp -d)" && pwd -P)"; trap 'rm -rf "$T"' EXIT   # real path: macOS /var is a symlink
 fail() { echo "FAIL: $*" >&2; exit 1; }
 if [ "$(uname -s)" != Linux ]; then
   out="$(HOME="$T" bash "$SETUP" --apply)"; case "$out" in *"Linux only"*) echo "ok (non-Linux skip)"; exit 0 ;; esac

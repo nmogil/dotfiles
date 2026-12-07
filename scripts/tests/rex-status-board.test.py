@@ -394,7 +394,7 @@ def server(sessions, host_id):
 class RunTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        d = Path(self.tmp.name)
+        d = Path(self.tmp.name).resolve()   # macOS: /var is a symlink to /private/var
         self.d = d
         bin_dir = d / "bin"
         bin_dir.mkdir()
