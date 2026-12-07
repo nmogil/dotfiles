@@ -75,6 +75,9 @@ Usage: ./dot <command> [args]
   rexboard [flags]     Install/check rexboard (Mac: Homebrew; Linux: pinned,
                        checksum-verified release; --apply/--check/--dry-run;
                        see docs/rexboard.md)
+  board [flags]        Install/check rex-status-board, the 15-minute Markdown
+                       status board of every Rex tab (Linux systemd user timer;
+                       --apply/--check/--dry-run; see docs/rex-status-board.md)
   leaf [flags]         Install/check Leaf (pinned, checksum-verified release on
                        Mac + Linux; Mac: adds it to Rex's palette; Linux: links
                        it onto the default PATH; --apply/--check/--dry-run;
@@ -349,6 +352,7 @@ case "$cmd" in
       *) echo "dot: rex needs 'install', 'upgrade', 'config', or 'status-smoke'" >&2; usage; exit 1 ;;
     esac ;;
   rexboard) run scripts/setup-rexboard.sh "$@" ;;
+  board) run scripts/setup-rex-status-board.sh "$@" ;;
   leaf)
     case "${1:-}" in
       pi) shift; run scripts/setup-leaf-pi.sh "$@" ;;
