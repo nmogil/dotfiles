@@ -110,7 +110,8 @@ class HostConfig:
     capture: bool        # may we read the tab's screen? Never on a status-only board.
     server: str | None   # a `rex hosts` label or server address; None = this machine
     restricted: bool = False   # on a status-only board: labels and status only
-    host_id: str | None = None # capture hosts: the Rex host id whose blocks' screens may be read
+    host_id: str | None = None # capture hosts: the Rex host id whose blocks' screens may be read;
+                               # status-only hosts: the Rex host id that must never be read
 
 
 @dataclasses.dataclass(frozen=True)
@@ -231,13 +232,19 @@ def load_config(path: Path) -> Config:
         status_only = boards[h["board"]].status_only
         capture = _bool(h, "capture", f"host {name!r} capture", False) and not status_only
         host_id = h.get("host_id")
-        if capture and not (isinstance(host_id, str) and re.fullmatch(r"[0-9a-f-]{8,}", host_id)):
-            raise BoardError(f"rex-status-board: host {name!r} has capture: true, so it needs its Rex host_id "
+        if (capture or status_only) and not (isinstance(host_id, str) and re.fullmatch(r"[0-9a-f-]{8,}", host_id)):
+            why = "capture: true" if capture else "a status-only board"
+            raise BoardError(f"rex-status-board: host {name!r} is on {why}, so it needs its Rex host_id "
                              f"(run rex-status-board --host-ids)")
         hosts.append(HostConfig(name=name, board=h["board"], capture=capture, server=server,
-                                restricted=status_only, host_id=host_id if capture else None))
+                                restricted=status_only, host_id=host_id if (capture or status_only) else None))
     if not hosts:
         raise BoardError("rex-status-board: config has no hosts")
+    protected = {h.host_id for h in hosts if h.restricted}
+    for h in hosts:
+        if h.capture and h.host_id in protected:
+            raise BoardError(f"rex-status-board: host {h.name!r} pins host_id {h.host_id}, "
+                             "which is a status-only machine's; it can't be captured")
     try:
         tz = ZoneInfo(raw.get("timezone", "America/New_York"))
     except Exception:
@@ -481,11 +488,19 @@ def capture_screens(cfg: Config, results: list[HostResult]) -> None:
     """Read the live screen of each block on a capture host whose Rex host id is that host's pinned host_id.
 
     Any other block (one running on another machine, or every block of a
-    server that isn't the machine the config says) is left unread."""
+    server that isn't the machine the config says) is left unread. A pin that
+    shows up on a status-only host this run is not captured at all."""
+    protected = {h.host_id for h in cfg.hosts if h.restricted}
+    for r in results:
+        if r.host.restricted:
+            protected |= {t.host_id for t in r.tabs if t.host_id}
 
     def capture(r: HostResult) -> None:
         h = r.host
         if not h.capture or r.offline:
+            return
+        if h.host_id in protected:
+            r.gaps.append("screens not read: this host's pinned host_id was seen on a status-only host")
             return
         rex = Rex(cfg, h.server, time.monotonic() + cfg.host_budget_s)
         skipped = 0
@@ -1150,33 +1165,46 @@ def content_key(text: str) -> str:
 def write_if_changed(path: Path, text: str) -> bool:
     """Atomic write (temp file + rename) unless the file already says the same, ignoring its time line.
 
-    Keeps an existing file's permissions; a new board is 0600."""
-    mode = 0o600
+    The directory is opened once without following a symlink, and the read,
+    the temp file and the rename all go through that descriptor, so a
+    directory swapped mid-write can't redirect it. A board that is a symlink
+    or not a regular file is refused. Keeps an existing file's permissions;
+    a new board is 0600."""
+    path.parent.mkdir(parents=True, exist_ok=True)
     if path.parent.resolve() != path.parent:
         raise OSError(f"{path.parent} goes through a symlink; not writing through it")
-    if path.is_symlink() or (path.exists() and not path.is_file()):
-        raise OSError(f"{path} is a symlink or not a regular file; not writing through it")
+    dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        current = path.read_text()
-        mode = stat.S_IMODE(path.stat().st_mode)
-        if content_key(current) == content_key(text):
-            return False
-    except FileNotFoundError:
-        pass
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w") as f:
-            f.write(text)
-            f.flush()
-            os.fsync(f.fileno())
-        os.chmod(tmp, mode)
-        os.replace(tmp, path)
-    except BaseException:
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(tmp)
-        raise
-    return True
+        name, mode = path.name, 0o600
+        try:
+            st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        except FileNotFoundError:
+            st = None
+        if st is not None:
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError(f"{path} is a symlink or not a regular file; not writing through it")
+            mode = stat.S_IMODE(st.st_mode)
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
+            with os.fdopen(fd, "r", errors="replace") as f:
+                if content_key(f.read()) == content_key(text):
+                    return False
+        tmp = f".{name}.{os.getpid()}.{int(time.time() * 1000)}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
+        try:
+            with os.fdopen(fd, "w") as f:
+                f.write(text)
+                f.flush()
+                os.fchmod(f.fileno(), mode)
+                os.fsync(f.fileno())
+            os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+        except BaseException:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(tmp, dir_fd=dfd)
+            raise
+        os.fsync(dfd)
+        return True
+    finally:
+        os.close(dfd)
 
 
 def append_log(state_dir: Path, lines: list[str]) -> None:

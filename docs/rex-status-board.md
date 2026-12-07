@@ -42,14 +42,15 @@ names stay out of this repo.
 | `hosts[].name` | the Machine column; unique |
 | `hosts[].server` | `local` (this machine), a `rex hosts` label, or a Rex server address; unique |
 | `hosts[].capture` | `true`: read the live screen for model, context % and the last message (ignored on a status-only board) |
-| `hosts[].host_id` | required with `capture: true`: the Rex host id of that machine (`rex-status-board --host-ids` prints them). Only blocks running on it are captured |
+| `hosts[].host_id` | required for capture hosts and status-only hosts: the Rex host id of that machine (`rex-status-board --host-ids` prints them). A capture host's screens are read only from blocks running on its id; a capture pin may not equal a status-only host's id |
 | `stall_hours`, `handoff_context_pct` | defaults 2 and 70 |
 | `timeout_s`, `host_budget_s` | per call (15) and per host per run (120); hosts are read in parallel |
 
 The config is checked strictly: duplicate host names or servers, two boards
 on one path, `capture`/`status_only` values other than `true` or `false`
-(`null` included), `capture: true` without a `host_id`, and more than one
-Todoist key are errors.
+(`null` included), a capture or status-only host without a `host_id`, a
+capture pin equal to a status-only host's id, and more than one Todoist key
+are errors.
 
 ## Where the data comes from
 
@@ -77,7 +78,9 @@ A screen is read only from a block whose Rex host id (from `session.view`) is
 the `host_id` pinned for its capture host. A server address that turns out to
 be another machine, or a block that runs on another machine, is left unread
 and counted in a `not read` row. The check needs nothing from the
-status-only machine, so it holds while that machine is offline.
+status-only machine, so it holds while that machine is offline. A capture pin
+that equals a status-only host's declared id is a config error, and one that
+shows up among a status-only host's blocks in a run isn't captured that run.
 
 rexboard itself isn't run: its snapshot (`rexboard ls --direct`) fetches
 terminal titles and status messages from every `rex hosts` entry, and can
@@ -134,7 +137,8 @@ log. Past-deadline asks are flagged. The board never edits these files.
   file on disk says something different (ignoring the "Updated" line). An
   existing board keeps its permissions; a new one is `0600`. A board path
   that is a symlink or not a regular file, or whose directory goes through a
-  symlink, is refused, not followed.
+  symlink, is refused, not followed. The directory is opened once (no
+  symlink following) and the read, temp file and rename all use it.
 - One line per run in `~/.local/state/board/board.log` (rotated at 1 MB):
   duration, tabs per host or `offline`, boards written or unchanged; then any
   warnings. `journalctl --user -u rex-status-board` has the unit's side.

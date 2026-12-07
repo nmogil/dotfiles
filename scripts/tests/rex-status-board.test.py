@@ -392,7 +392,7 @@ class RunTests(unittest.TestCase):
                 {"name": "hermes", "server": "local", "board": "main", "capture": True, "host_id": "aaaa-1111"},
                 {"name": "mac", "server": "https://mac.example", "board": "main", "capture": True, "host_id": "aaaa-2222"},
                 # capture: true is ignored on a status-only board.
-                {"name": "other", "server": "fw-label", "board": "other", "capture": True},
+                {"name": "other", "server": "fw-label", "board": "other", "capture": True, "host_id": "bbbb-3333"},
             ],
         }))
         self.state = d / "state"
@@ -579,6 +579,33 @@ class RunTests(unittest.TestCase):
         r = self.run_board("--check-config")
         self.assertEqual(r.returncode, 1)
         self.assertIn("needs its Rex host_id", r.stderr)
+
+    def test_capture_pin_overlapping_a_status_only_machine(self):
+        cfg = json.loads(self.config.read_text())
+        cfg["hosts"][1]["host_id"] = "bbbb-3333"                 # mac pinned to the work machine's id
+        self.config.write_text(json.dumps(cfg))
+        r = self.run_board("--check-config")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("status-only machine's", r.stderr)
+        # The work machine's declared id is wrong, but its blocks show the mac pin: still no capture.
+        cfg["hosts"][1]["host_id"] = "aaaa-2222"
+        cfg["hosts"][2]["host_id"] = "cccc-4444"
+        self.config.write_text(json.dumps(cfg))
+        self.scenario["servers"]["fw-label"]["host_id"] = "aaaa-2222"
+        for b in self.scenario["servers"]["fw-label"]["blocks"].values():
+            b.pop("host_id", None)
+        self.write_scenario()
+        self.assertEqual(self.run_board().returncode, 0)
+        self.assertFalse(self.board_calls("https://mac.example", "format"))
+        self.assertIn("pinned host_id was seen on a status-only host", (self.vault / "_board.md").read_text())
+
+    def test_status_only_host_needs_a_host_id(self):
+        cfg = json.loads(self.config.read_text())
+        del cfg["hosts"][2]["host_id"]
+        self.config.write_text(json.dumps(cfg))
+        r = self.run_board("--check-config")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("status-only board, so it needs its Rex host_id", r.stderr)
 
     def test_host_ids_helper(self):
         r = self.run_board("--host-ids")
