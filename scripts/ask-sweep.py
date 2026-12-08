@@ -469,12 +469,13 @@ def writes_lane_asks(dest: str, folder: str | None) -> bool:
     return target in bash_write_destinations(cmd)
 
 
+_END = r"(?![\w.-])"   # the whole filename: `_asks.md.bak` or `_asks.md-old` is another file
 BASH_DEST_RES = (
-    re.compile(r"sed\s+-i[^;&|\n]*?(?<![\w/.-])((?:/|\.{1,2}/)?[\w./-]*_asks\.md)"),            # sed -i … FILE
-    re.compile(r">>?\s*(['\"]?)((?:/|\.{1,2}/)?[\w./-]*_asks\.md)\1"),                         # > FILE, >> FILE
+    re.compile(r"sed\s+-i[^;&|\n]*?(?<![\w/.-])((?:/|\.{1,2}/)?[\w./-]*_asks\.md)" + _END),     # sed -i … FILE
+    re.compile(r">>?\s*(['\"]?)((?:/|\.{1,2}/)?[\w./-]*_asks\.md)\1" + _END),                  # > FILE, >> FILE
     re.compile(r"open\(\s*['\"]((?:/|\.{1,2}/)?[\w./-]*_asks\.md)['\"]\s*,\s*['\"][wa]"),    # open('FILE', 'w')
 )
-P_ASSIGN_RE = re.compile(r"\bp\s*=\s*['\"]((?:/|\.{1,2}/)?[\w./-]*_asks\.md)['\"]")
+P_ASSIGN_RE = re.compile(r"\bp\s*=\s*['\"]([^'\"]*)['\"]")   # every assignment to p, whatever the file
 P_OPEN_RE = re.compile(r"open\(\s*p\s*,\s*['\"][wa]")
 CD_RE = re.compile(r"\bcd\s+(['\"]?)(/[^\s'\";&|]+)\1")
 
@@ -491,13 +492,12 @@ def bash_write_destinations(cmd: str) -> set[str]:
     for rx in BASH_DEST_RES:
         for m in rx.finditer(cmd):
             found.append((m.start(), m.group(m.lastindex)))
-    if P_OPEN_RE.search(cmd):
-        for m in P_ASSIGN_RE.finditer(cmd):
-            # Only the last assignment before the open counts.
-            opens = [o.start() for o in P_OPEN_RE.finditer(cmd) if o.start() > m.start()]
-            later = [a.start() for a in P_ASSIGN_RE.finditer(cmd) if m.start() < a.start() < (opens[0] if opens else -1)]
-            if opens and not later:
-                found.append((m.start(), m.group(1)))
+    assigns = list(P_ASSIGN_RE.finditer(cmd))
+    for o in P_OPEN_RE.finditer(cmd):
+        # The value p has at this open: the last assignment before it.
+        before = [a for a in assigns if a.start() < o.start()]
+        if before and re.fullmatch(r"(?:/|\.{1,2}/)?[\w./-]*_asks\.md", before[-1].group(1)):
+            found.append((before[-1].start(), before[-1].group(1)))
     out = set()
     for pos, f in found:
         if os.path.isabs(f):

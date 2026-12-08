@@ -112,6 +112,10 @@ class UnitTests(unittest.TestCase):
         self.assertTrue(sw.writes_lane_asks(script, "/v/team"))
         self.assertFalse(sw.writes_lane_asks(script, "/v/other"))
         self.assertFalse(sw.writes_lane_asks("bash:sed -i s/x/y/ _asks.md", "/v/team"))   # no cd: can't place it
+        self.assertFalse(sw.writes_lane_asks("bash:cd /v/team && cat _asks.md > _asks.md.bak", "/v/team"))
+        self.assertFalse(sw.writes_lane_asks("bash:cd /v/team && sed -i s/x/y/ _asks.md-old", "/v/team"))
+        reassigned = "bash:cd /v/team && python3 - <<EOF\np='_asks.md'\ns=open(p).read()\np='notes.md'\nopen(p,'w').write(s)\nEOF"
+        self.assertFalse(sw.writes_lane_asks(reassigned, "/v/team"))
 
     def test_pr_refs(self):
         cfg = config_obj(repos={"partnerrepo": "partner/partnerrepo"})
