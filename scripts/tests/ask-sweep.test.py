@@ -301,6 +301,17 @@ class RunTests(unittest.TestCase):
         self.assertFalse(self.inbox.exists(), "dry-run posted to pm-inbox")
         self.assertFalse((self.d / "state").exists(), "dry-run kept state")
 
+    def test_works_without_ripgrep(self):
+        """CI runners have no rg: the log scan must not depend on it (it once silently found nothing)."""
+        (self.d / "bin" / "rg").write_text("#!/usr/bin/env bash\necho rg-called >> \"$FAKE_LOG.rg\"\nexit 127\n")
+        (self.d / "bin" / "rg").chmod(0o755)
+        env = dict(os.environ, FAKE_SCENARIO=str(self.d / "scenario.json"), FAKE_LOG=str(self.log),
+                   FAKE_INBOX=str(self.inbox), PATH=f"{self.d / 'bin'}:{os.environ.get('PATH', '')}")
+        r = subprocess.run([sys.executable, str(SCRIPT), "--config", str(self.config), "--state-dir",
+                            str(self.d / "state"), "--dry-run"], capture_output=True, text=True, env=env, timeout=120)
+        self.assertIn("## lane-a: 5 checked, 2 look done, 2 may be stale", r.stdout)
+        self.assertFalse(Path(str(self.log) + ".rg").exists(), "ask-sweep called rg")
+
     def test_real_run_posts_once_and_never_edits_asks(self):
         self.assertEqual(self.run_sweep().returncode, 0)
         posts = self.inbox.read_text().splitlines()

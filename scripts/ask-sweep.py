@@ -201,7 +201,7 @@ class Result:
 
 
 class SessionLogs:
-    """Finds facts in the Pi session logs with one ripgrep pass per run, and caches them in state."""
+    """Finds facts in the Pi session logs (a plain Python scan) and caches them in state."""
 
     def __init__(self, cfg: Config, cache: dict[str, Any]):
         self.cfg = cfg
@@ -240,11 +240,7 @@ class SessionLogs:
         files = self._files()
         if not files:
             return
-        argv = ["rg", "-l", "-F"] + [x for p in sorted(patterns) for x in ("-e", p)] + files
-        try:
-            hits = subprocess.run(argv, capture_output=True, text=True, timeout=120).stdout.split("\n")
-        except (FileNotFoundError, subprocess.TimeoutExpired):
-            hits = []
+        hits = files_containing(files, patterns)
         filed: dict[str, dt.datetime] = {}
         drafts: dict[str, dict[str, Any]] = {}
         for f in filter(None, hits):
@@ -305,14 +301,13 @@ class SessionLogs:
         """{DM channel id: person's name} from every draft-creation result in the logs (cached)."""
         if "dms" not in self.cache:
             dms: dict[str, str] = {}
-            files = self._files()
-            try:
-                out = subprocess.run(["rg", "-o", "--no-filename", "-e", INFO_RE_TEXT] + files,
-                                     capture_output=True, text=True, timeout=120).stdout
-            except (FileNotFoundError, subprocess.TimeoutExpired):
-                out = ""
             seen: dict[str, dict[str, int]] = {}
-            for m in re.finditer(INFO_RE_TEXT, out):
+            out = []
+            for f in files_containing(self._files(), {"channel_info"}):
+                with contextlib.suppress(OSError):
+                    with open(f, errors="replace") as fh:
+                        out += [line for line in fh if "channel_info" in line]
+            for m in re.finditer(INFO_RE_TEXT, "".join(out)):
                 name = m.group(2).strip()
                 # Real tool results only: our own grep commands and notes also mention these ids.
                 if m.group(1).startswith("D") and re.fullmatch(r"[A-Za-z][A-Za-z .'-]{0,58}", name):
@@ -392,6 +387,23 @@ def draft_destination(line: str, draft_id: str) -> dict[str, Any] | None:
         return {"channel": chan, "name": name, "thread": next(iter(threads)) if len(threads) == 1 else None,
                 "ambiguous": len(threads) > 1}
     return None
+
+
+def files_containing(files: list[str], patterns: set[str]) -> list[str]:
+    """The files that contain any of the patterns (plain substrings), in Python.
+
+    No ripgrep: it isn't installed everywhere (CI runners don't have it), and
+    a missing tool must never look like "nothing found". About 3 s for 30
+    days of Pi logs; results are cached in state."""
+    needles = [p.encode() for p in patterns if p]
+    out = []
+    for f in files:
+        with contextlib.suppress(OSError):
+            with open(f, "rb") as fh:
+                data = fh.read()
+            if any(n in data for n in needles):
+                out.append(f)
+    return out
 
 
 def parse_iso(s: Any) -> dt.datetime | None:
