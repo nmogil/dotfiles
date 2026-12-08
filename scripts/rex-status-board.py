@@ -73,6 +73,7 @@ MARKER_READ_BYTES = 4096
 STATE_VERSION = 2   # bump when the screen hash changes, so old hashes aren't read as changes
 
 STATE_BLOCKED = "Blocked"
+PROMPT_KINDS = {"question": "a question", "permission": "a permission prompt", "auth": "a sign-in"}
 STATE_WAITING = "Waiting on Noah"
 STATE_WORKING = "Working"
 STATE_STALLED = "Stalled"
@@ -937,9 +938,9 @@ def classify(t: Tab, cfg: Config, now: dt.datetime, asks: list[Ask], markers: li
         t.state, t.note = STATE_BLOCKED, f"{blocked_marker.path.name}: {blocked_marker.first_line}"
     elif t.says_blocked and not working:
         t.state, t.note = STATE_BLOCKED, t.last_line or "BLOCKED"
-    elif t.rex_state == "blocked":
-        kind = {"question": "a question", "permission": "a permission prompt", "auth": "a sign-in"}.get(t.rex_kind or "", "input")
-        t.state, t.note = STATE_WAITING, f"Rex: waiting on {kind}"
+    elif t.rex_state == "blocked" and t.rex_kind in PROMPT_KINDS:
+        # A real prompt: Rex says what kind. A bare "blocked" with no kind isn't proof of one.
+        t.state, t.note = STATE_WAITING, f"Rex: waiting on {PROMPT_KINDS[t.rex_kind]}"
     elif my_asks:
         a = my_asks[0]
         t.state, t.note = STATE_WAITING, f"ask {a.id}: {a.ask}"
@@ -958,7 +959,8 @@ def classify(t: Tab, cfg: Config, now: dt.datetime, asks: list[Ask], markers: li
         t.state, t.note = STATE_STALLED, f"task {tid} open, no change for {fmt_duration(idle_for)}"
     else:
         t.state = STATE_IDLE
-        t.note = f"{waiting_marker.path.name}: {waiting_marker.first_line}" if waiting_marker else (t.last_line or "")
+        t.note = (f"{waiting_marker.path.name}: {waiting_marker.first_line}" if waiting_marker
+                  else "Rex: blocked, no prompt kind given" if t.rex_state == "blocked" else (t.last_line or ""))
         quiet_since = t.last_activity or t.first_seen
         if quiet_since is not None and now - quiet_since >= dt.timedelta(hours=cfg.stale_hours):
             t.state = STATE_STALE

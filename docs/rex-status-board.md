@@ -100,7 +100,7 @@ start a local Rex server when none is running.
 | State | When |
 |---|---|
 | Blocked | Rex reports `error`; an open `<task>.BLOCKED` matches the tab; or its last message starts with `BLOCKED` |
-| Waiting on Noah | only: an open row in a lane `_asks.md` whose `from` is this tab, or a real Rex prompt (Rex reports the tab `blocked` on a question, permission or sign-in). The tab's text isn't read for questions or requests, and `<task>.WAITING` markers only show as a note |
+| Waiting on Noah | only: an open row in a lane `_asks.md` whose `from` is this tab, or a real Rex prompt (Rex reports the tab `blocked` with a prompt kind: question, permission or sign-in; a bare `blocked` with no kind shows as Idle with a note). The tab's text isn't read for questions or requests, and `<task>.WAITING` markers only show as a note |
 | Working | Rex reports `working`, or subagents do |
 | Scheduled | not waiting, blocked or actively working, and an armed systemd timer on this machine has the tab's task id as a word in its unit name (`lane-12h-nightly-check.timer` for `12h …`), or an open `<task>.SCHEDULED` marker matches the tab. The note says which timer fires when |
 | Stalled | working, or holding an open task, with no change for `stall_hours`, and nothing scheduled |

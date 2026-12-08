@@ -179,6 +179,7 @@ class Evidence:
     source: str      # slack / todoist / github / rex / deadline
     text: str
     at: dt.datetime | None = None
+    key: str = ""    # stable id of the fact (e.g. "slack:Dr…:sent"): what dedupes pm-inbox posts
 
 
 @dataclasses.dataclass
@@ -216,7 +217,12 @@ class SessionLogs:
         return out
 
     def prime(self, ask_keys: dict[str, str], draft_ids: set[str]) -> None:
-        """ask_keys: {lane/id: id}. Scans only for what isn't cached yet."""
+        """ask_keys: {lane/id: id}. Scans only for what isn't cached yet.
+
+        Filed time: the earliest log line that has both the row (`| P-020 |`)
+        and that lane's `<lane>/_asks.md` path, i.e. the PM writing it.
+        Draft destination: only a draft tool's own result (a codemode or MCP
+        tool result that created a draft), never a note, grep or quote."""
         need_asks = {k: v for k, v in ask_keys.items() if k not in self.cache["filed"]}
         need_drafts = {d for d in draft_ids if d not in self.cache["drafts"]}
         if not need_asks and not need_drafts:
@@ -236,21 +242,23 @@ class SessionLogs:
             with contextlib.suppress(OSError):
                 with open(f, errors="replace") as fh:
                     for line in fh:
-                        if "| " in line:
-                            for i in set(need_asks.values()):
-                                if f"| {i} |" in line:
+                        if "| " in line and "_asks.md" in line:
+                            for k, i in need_asks.items():
+                                lane = k.split("/", 1)[0]
+                                if f"| {i} |" in line and f"{lane}/_asks.md" in line:
                                     at = line_time(line)
-                                    if at and (i not in filed or at < filed[i]):
-                                        filed[i] = at
-                        for d in need_drafts:
+                                    if at and (k not in filed or at < filed[k]):
+                                        filed[k] = at
+                        if need_drafts and is_draft_creation(line):
+                            for d in need_drafts:
                                 if d in line:
                                     found = draft_destination(line, d)
                                     at = line_time(line)
                                     if found and at and (d not in drafts or at < parse_iso(drafts[d]["created_at"])):
                                         drafts[d] = {**found, "created_at": at.isoformat()}
-        for k, i in need_asks.items():
-            if i in filed:
-                self.cache["filed"][k] = filed[i].isoformat()
+        for k in need_asks:
+            if k in filed:
+                self.cache["filed"][k] = filed[k].isoformat()
         for d in need_drafts:
             if d in drafts:
                 self.cache["drafts"][d] = drafts[d]
@@ -289,6 +297,18 @@ INFO_AFTER_RE = r"""[^{}]{0,40}channel_info[\\":{ ]*channel_id[\\": ]*([CDG][A-Z
 LINK_BEFORE_RE = re.compile(r"""/archives/([CDG][A-Z0-9]{6,})(?:(?!draft_id).){0,200}draft_id[\\": ]*$""")
 INFO_RE_TEXT = r"""channel_info[\\":{ ]*channel_id[\\": ]*([CDG][A-Z0-9]{6,})[\\", ]*name[\\": ]*([^\\"\n]{1,60})"""
 THREAD_NEAR_RE = re.compile(r"""thread_ts[\\": ]*(\d{10}\.\d{6})""")
+
+
+def is_draft_creation(line: str) -> bool:
+    """A tool result from creating a Slack draft: codemode or an MCP/Slack tool, not bash/read/search."""
+    if "draft_id" not in line or not ("slack_send_message_draft" in line or "Draft created" in line):
+        return False
+    try:
+        msg = json.loads(line).get("message") or {}
+    except json.JSONDecodeError:
+        return False
+    tool = str(msg.get("toolName") or "")
+    return msg.get("role") == "toolResult" and (tool == "codemode" or tool.startswith("mcp") or "slack" in tool)
 
 
 def draft_destination(line: str, draft_id: str) -> dict[str, Any] | None:
@@ -335,51 +355,56 @@ def line_time(line: str) -> dt.datetime | None:
 
 
 def slack_signals(cfg: Config, ask, logs: SessionLogs, filed_at: dt.datetime | None) -> tuple[list[Evidence], int, int]:
-    """Evidence per Slack draft the ask names: did Noah post in that conversation after the draft was made?"""
+    """Evidence per Slack draft the ask names: did Noah post where that draft was, after it was made?
+
+    A draft made in a thread only counts a reply from Noah in that thread; a
+    top-level draft only a top-level message. A draft found only by the
+    person's name counts messages after the ask was filed, and only flags."""
     out: list[Evidence] = []
     drafts = DRAFT_RE.findall(ask.ask + " " + ask.status_text)
-    threads = THREAD_RE.findall(ask.ask)
+    ask_threads = THREAD_RE.findall(ask.ask)
     sent = 0
     for d in dict.fromkeys(drafts):
-        info = logs.draft(d) or dm_by_name(cfg, ask.ask, logs, filed_at)
+        info = logs.draft(d)
+        by_name = False
+        if not info:
+            info = dm_by_name(cfg, ask.ask, logs, filed_at)
+            by_name = info is not None
         if not info:
             out.append(Evidence("info", "slack", f"draft {d}: destination not found in the Pi logs or the ask text"))
             continue
-        if not info.get("name"):
-            info = {**info, "name": logs.known_dms().get(info["channel"])}
-        # From when the draft was made: Noah may send it before the ask is even filed.
         since = parse_iso(info["created_at"])
-        msgs: list[dict[str, Any]] = []
-        calls = [["conversations.history", f"channel={info['channel']}", f"oldest={since.timestamp():.6f}", "limit=200"]]
-        for ts in dict.fromkeys(threads + ([info["thread"]] if info.get("thread") else [])):
-            calls.append(["conversations.replies", f"channel={info['channel']}", f"ts={ts}",
-                          f"oldest={since.timestamp():.6f}", "limit=200"])
-        err = None
-        for c in calls:
-            data, e = run_json([cfg.slack_cli, "api", *c], cfg.timeout_s)
-            if e or not (data or {}).get("ok"):
-                err = e or (data or {}).get("error") or "failed"
-                continue
-            msgs += data.get("messages", [])
+        thread = info.get("thread") or (ask_threads[0] if len(ask_threads) == 1 else None)
+        if thread:
+            call = ["conversations.replies", f"channel={info['channel']}", f"ts={thread}",
+                    f"oldest={since.timestamp():.6f}", "limit=200"]
+        else:
+            call = ["conversations.history", f"channel={info['channel']}", f"oldest={since.timestamp():.6f}", "limit=200"]
+        data, err = run_json([cfg.slack_cli, "api", *call], cfg.timeout_s)
+        if not err and not (data or {}).get("ok"):
+            err = (data or {}).get("error") or "failed"
+        msgs = [] if err else data.get("messages", [])
+        if thread:
+            msgs = [m for m in msgs if m.get("ts") != thread]   # the thread's parent isn't a reply
         mine = sorted((m for m in msgs if m.get("user") == cfg.noah_slack_user and float(m.get("ts", 0)) > since.timestamp()),
                       key=lambda m: float(m["ts"]))
-        if not info.get("name"):
+        name = info.get("name") or logs.known_dms().get(info["channel"])
+        if not name:
             other = next((m["user"] for m in msgs if m.get("user") and m["user"] != cfg.noah_slack_user), None)
-            info = {**info, "name": user_name(cfg, other, logs) if other else info["channel"]}
+            name = user_name(cfg, other, logs) if other else info["channel"]
+        where = f"{name}{' (thread)' if thread else ''}"
         if mine:
             m = mine[0]
             text = " ".join((m.get("text") or "").split())[:70]
-            by_name = "(matched by name)" in (info.get("name") or "")
-            # A DM found only by the person's name, with no draft time, is weaker: flag, don't close.
             if not by_name:
                 sent += 1
-            out.append(Evidence(STALE if by_name else DONE, "slack", f"draft {d}: Noah posted in {info['name']} at "
-                                f"{fmt_et(from_ts(m['ts']), cfg.timezone)}: “{text}”", from_ts(m["ts"])))
+            out.append(Evidence(STALE if by_name else DONE, "slack",
+                                f"draft {d}: Noah posted in {where} at {fmt_et(from_ts(m['ts']), cfg.timezone)}: “{text}”",
+                                from_ts(m["ts"]), key=f"slack:{d}:{'name' if by_name else 'sent'}"))
         elif err:
-            out.append(Evidence("info", "slack", f"draft {d}: couldn't read {info['name']} ({err})"))
+            out.append(Evidence("info", "slack", f"draft {d}: couldn't read {where} ({err})"))
         else:
-            out.append(Evidence("info", "slack", f"draft {d}: nothing from Noah in {info['name']} since "
-                                f"{fmt_et(since, cfg.timezone)}"))
+            out.append(Evidence("info", "slack", f"draft {d}: nothing from Noah in {where} since {fmt_et(since, cfg.timezone)}"))
     return out, sent, len(dict.fromkeys(drafts))
 
 
@@ -401,8 +426,8 @@ def dm_by_name(cfg: Config, text: str, logs: SessionLogs, filed_at: dt.datetime 
 
     Noah's token can't list DMs, so the person → DM map comes from the other
     drafts in the Pi logs (each records its DM's id and the person's name).
-    The draft's own time is unknown here, so the window starts a day before
-    the ask was filed."""
+    The draft's own time is unknown here, so only messages after the ask was
+    filed count."""
     m = DM_NAME_RE.search(text)
     if not m or filed_at is None:
         return None
@@ -411,8 +436,7 @@ def dm_by_name(cfg: Config, text: str, logs: SessionLogs, filed_at: dt.datetime 
     if len(matches) != 1:
         return None   # nobody, or more than one person with that first name: don't guess
     chan, name = next(iter(matches.items()))
-    return {"channel": chan, "name": name + " (matched by name)", "thread": None,
-            "created_at": (filed_at - dt.timedelta(days=1)).isoformat()}
+    return {"channel": chan, "name": name + " (matched by name)", "thread": None, "created_at": filed_at.isoformat()}
 
 
 def todoist_signals(cfg: Config, ask) -> tuple[list[Evidence], int, int]:
@@ -424,11 +448,12 @@ def todoist_signals(cfg: Config, ask) -> tuple[list[Evidence], int, int]:
         if err:
             out.append(Evidence("info", "todoist", f"task {tid}: couldn't read ({err})"))
         elif data.get("is_deleted"):
-            out.append(Evidence(STALE, "todoist", f"task {tid} was deleted"))
+            out.append(Evidence(STALE, "todoist", f"task {tid} was deleted", key=f"todoist:{tid}:deleted"))
         elif data.get("checked") or data.get("completed_at"):
             done += 1
             at = parse_iso(data.get("completed_at"))
-            out.append(Evidence(DONE, "todoist", f"task {tid} completed {fmt_et(at, cfg.timezone)}", at))
+            out.append(Evidence(DONE, "todoist", f"task {tid} completed {fmt_et(at, cfg.timezone)}", at,
+                                key=f"todoist:{tid}:completed"))
         else:
             out.append(Evidence("info", "todoist", f"task {tid} still open"))
     return out, done, len(ids)
@@ -447,8 +472,13 @@ def pr_refs(cfg: Config, text: str, known_repos: set[str]) -> list[tuple[str, in
 
 
 def github_signals(cfg: Config, ask, filed_at: dt.datetime | None, known_repos: set[str]) -> list[Evidence]:
+    """Merged, closed or reviewed by someone else since the ask was filed. Needs a known filing time."""
     out: list[Evidence] = []
-    for repo, n in pr_refs(cfg, ask.ask, known_repos):
+    refs = pr_refs(cfg, ask.ask, known_repos)
+    if refs and filed_at is None:
+        return [Evidence("info", "github", "PRs not checked: the ask's filing time isn't in the Pi logs")]
+    noah = cfg.noah_github_login.lower()
+    for repo, n in refs:
         data, err = run_json([cfg.gh_bin, "pr", "view", str(n), "--repo", repo, "--json",
                               "state,mergedAt,closedAt,reviews"], cfg.timeout_s)
         label = f"{repo.split('/')[-1]} #{n}"
@@ -456,45 +486,57 @@ def github_signals(cfg: Config, ask, filed_at: dt.datetime | None, known_repos: 
             out.append(Evidence("info", "github", f"{label}: couldn't read ({err})"))
             continue
         merged, closed = parse_iso(data.get("mergedAt")), parse_iso(data.get("closedAt"))
-        if merged and (not filed_at or merged > filed_at):
-            out.append(Evidence(STALE, "github", f"{label} merged {fmt_et(merged, cfg.timezone)}", merged))
-        elif data.get("state") == "CLOSED" and closed and (not filed_at or closed > filed_at):
-            out.append(Evidence(STALE, "github", f"{label} closed {fmt_et(closed, cfg.timezone)}", closed))
+        if merged and merged > filed_at:
+            out.append(Evidence(STALE, "github", f"{label} merged {fmt_et(merged, cfg.timezone)}", merged,
+                                key=f"github:{repo}#{n}:merged"))
+        elif data.get("state") == "CLOSED" and closed and closed > filed_at:
+            out.append(Evidence(STALE, "github", f"{label} closed {fmt_et(closed, cfg.timezone)}", closed,
+                                key=f"github:{repo}#{n}:closed"))
         reviews = [r for r in data.get("reviews") or []
-                   if (r.get("author") or {}).get("login") not in (cfg.noah_github_login, None)
-                   and (at := parse_iso(r.get("submittedAt"))) and (not filed_at or at > filed_at)]
+                   if str((r.get("author") or {}).get("login") or "").lower() not in (noah, "")
+                   and (at := parse_iso(r.get("submittedAt"))) and at > filed_at]
         if reviews:
             r = max(reviews, key=lambda r: r["submittedAt"])
             at = parse_iso(r["submittedAt"])
             out.append(Evidence(STALE, "github", f"{label}: {r['author']['login']} reviewed "
-                                f"({r.get('state', '').lower().replace('_', ' ')}) {fmt_et(at, cfg.timezone)}", at))
+                                f"({r.get('state', '').lower().replace('_', ' ')}) {fmt_et(at, cfg.timezone)}", at,
+                                key=f"github:{repo}#{n}:reviewed:{r['author']['login'].lower()}"))
     return out
 
 
-def tab_signals(cfg: Config, ask, tabs: dict[tuple[str, str], Any] | None, default_machine: str,
+def tab_signals(cfg: Config, ask, tabs: dict[tuple[str, str], list[Any]] | None, default_machine: str,
                 now: dt.datetime) -> list[Evidence]:
+    """The ask's from-tab: gone, or idle in every pane. Only from a complete read of Rex."""
     if tabs is None or not ask.from_.strip():
         return []
     machine, where = rsb.parse_from(ask.from_)
     machine = machine or default_machine
     if " › " not in where:
         return []   # "lane PM" and other non-tab sources
-    t = tabs.get((machine, where))
-    if t is None:
-        return [Evidence(STALE, "rex", f"no tab named {machine}:{ask.from_.split('(')[0].strip()} (closed or renamed)")]
-    if t.rex_state != "working" and t.status_at and now - t.status_at >= dt.timedelta(hours=cfg.tab_idle_hours):
-        return [Evidence(STALE, "rex", f"tab {t.where} idle since {fmt_et(t.status_at, cfg.timezone)}", t.status_at)]
+    panes = tabs.get((machine, where))
+    if not panes:
+        return [Evidence(STALE, "rex", f"no tab named {machine}:{ask.from_.split('(')[0].strip()} (closed or renamed)",
+                         key=f"rex:{machine}:{where}:gone")]
+    if any(p.rex_state in ("working", "blocked") or p.children_working or p.read_error for p in panes):
+        return []
+    times = [p.status_at for p in panes if p.status_at]
+    last = max(times) if times else None
+    if last and now - last >= dt.timedelta(hours=cfg.tab_idle_hours):
+        return [Evidence(STALE, "rex", f"tab {panes[0].session} › {panes[0].tab} idle since {fmt_et(last, cfg.timezone)}",
+                         last, key=f"rex:{machine}:{where}:idle")]
     return []
 
 
 def deadline_signal(cfg: Config, ask, now: dt.datetime) -> list[Evidence]:
     if ask.deadline_at and now - ask.deadline_at > dt.timedelta(days=1):
-        return [Evidence(STALE, "deadline", f"deadline {ask.deadline} passed over a day ago; its default should apply")]
+        return [Evidence(STALE, "deadline", f"deadline {ask.deadline} passed over a day ago; its default should apply",
+                         key=f"deadline:{ask.deadline}")]
     return []
 
 
 def decide(drafts_sent: int, drafts: int, todo_done: int, todos: int, evidence: list[Evidence]) -> str | None:
-    if (drafts and drafts_sent == drafts) or (todos and todo_done == todos):
+    """done only when every draft and every Todoist task the ask names is confirmed."""
+    if (drafts or todos) and drafts_sent == drafts and todo_done == todos:
         return DONE
     if drafts_sent or todo_done or any(e.kind == STALE for e in evidence):
         return STALE
@@ -505,7 +547,7 @@ def decide(drafts_sent: int, drafts: int, todo_done: int, todos: int, evidence: 
 # Rex tabs (read-only, no screens)
 
 
-def read_tabs(cfg: Config, log: list[str]) -> tuple[dict[tuple[str, str], Any] | None, str]:
+def read_tabs(cfg: Config, log: list[str]) -> tuple[dict[tuple[str, str], list[Any]] | None, str]:
     if not cfg.board_config:
         return None, ""
     try:
@@ -514,14 +556,15 @@ def read_tabs(cfg: Config, log: list[str]) -> tuple[dict[tuple[str, str], Any] |
         log.append(f"board config: {e}")
         return None, ""
     hosts = [h for h in bcfg.hosts if not h.restricted]
-    tabs: dict[tuple[str, str], Any] = {}
+    tabs: dict[tuple[str, str], list[Any]] = {}
     for h in hosts:
         res = rsb.collect_host(bcfg, h)
-        if res.offline:
-            log.append(f"rex {h.name} offline: {res.offline}")
-            return None, ""   # can't tell closed from unreachable: no tab signals this run
+        if res.offline or res.gaps:
+            # Can't tell a closed tab from one we couldn't read: no tab signals this run.
+            log.append(f"rex {h.name} {'offline' if res.offline else 'only partly read'}: no tab signals this run")
+            return None, ""
         for t in res.tabs:
-            tabs[(h.name.lower(), rsb.norm_where(f"{t.session} › {t.tab}"))] = t
+            tabs.setdefault((h.name.lower(), rsb.norm_where(f"{t.session} › {t.tab}")), []).append(t)
     return tabs, (hosts[0].name.lower() if hosts else "")
 
 
@@ -560,9 +603,7 @@ def render_report(results: list[Result], cfg: Config, now: dt.datetime, log: lis
     return "\n".join(out) + "\n"
 
 
-def post(lane: Lane, line: str, dry_run: bool) -> str | None:
-    if dry_run or not lane.pm_inbox:
-        return None
+def post(lane: Lane, line: str) -> str | None:
     argv = [str(expand(lane.pm_inbox))] + (["--to", lane.pm_to] if lane.pm_to else []) + ["ask-sweep", line]
     try:
         p = subprocess.run(argv, capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
@@ -613,37 +654,57 @@ def sweep(cfg: Config, state_dir: Path, dry_run: bool, report_path: Path | None,
 
     report = render_report(results, cfg, now, log)
     if report_path:
-        report_path.parent.mkdir(parents=True, exist_ok=True)
-        report_path.write_text(report)
+        write_report(report_path, report, cfg)
     if dry_run:
         sys.stdout.write(report)
 
-    # pm-inbox: only verdicts that are new or whose evidence changed since the last post.
+    # pm-inbox: post a verdict only when it brings a fact (evidence key) not posted
+    # for that ask before. A source that fails and recovers adds nothing new, so
+    # it can't re-send; a newer, stronger verdict (stale -> done) does.
     posted = state.setdefault("posted", {})
-    messages: list[tuple[Lane, str, str]] = []
+    messages: list[tuple[Lane, str, str, list[str]]] = []
     for r in results:
         if not r.verdict:
             continue
         key = f"{r.lane}/{r.ask.id}"
-        line = summary_line(r, cfg.timezone)
-        sig = r.verdict + "|" + "|".join(sorted(e.text for e in r.evidence if e.kind in (DONE, STALE)))
-        if posted.get(key) != sig:
+        facts = sorted({e.key for e in r.evidence if e.kind in (DONE, STALE) and e.key})
+        before = posted.get(key) or {}
+        before_facts = set(before.get("facts", [])) if isinstance(before, dict) else set()
+        upgraded = r.verdict == DONE and (before.get("verdict") if isinstance(before, dict) else None) != DONE
+        if set(facts) - before_facts or upgraded:
             lane = next(l for l in cfg.lanes if l.name == r.lane)
-            messages.append((lane, key, line))
-            if not dry_run and lane.pm_inbox:
-                err = post(lane, line, dry_run)
-                if err:
-                    log.append(err)
-                else:
-                    posted[key] = sig
+            messages.append((lane, key, summary_line(r, cfg.timezone), facts))
     if dry_run:
         print("\n## Would post to pm-inbox\n")
-        for lane, _, line in messages:
+        for lane, _, line, _ in messages:
             target = f"pm-inbox{' --to ' + lane.pm_to if lane.pm_to else ''}" if lane.pm_inbox else "(no PM inbox: report only)"
             print(f"- {lane.name} → {target}: {line}")
         if not messages:
             print("Nothing new.")
         return 0
+
+    exit_code = 0
+    delivered = 0
+    rex_up = local_rex_up(cfg)
+    for lane, key, line, facts in messages:
+        if not lane.pm_inbox:
+            continue   # report only
+        if not rex_up:
+            # pm-inbox looks the PM tab up with `rex`; without a running local
+            # Rex server that call could start one. Hold the post for next run.
+            log.append(f"{key}: not posted: local Rex isn't running")
+            exit_code = 1
+            continue
+        err = post(lane, line)
+        if err:
+            log.append(f"{key}: {err}")
+            exit_code = 1
+            continue
+        delivered += 1
+        prev = posted.get(key) if isinstance(posted.get(key), dict) else {}
+        verdict = DONE if DONE in (prev.get("verdict"), next(r.verdict for r in results if f"{r.lane}/{r.ask.id}" == key)) else STALE
+        posted[key] = {"verdict": verdict, "facts": sorted(set(prev.get("facts", [])) | set(facts)),
+                       "at": now.isoformat()}
     state["last_run"] = now.isoformat()
     state_dir.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".state.", dir=state_dir)
@@ -653,10 +714,35 @@ def sweep(cfg: Config, state_dir: Path, dry_run: bool, report_path: Path | None,
     counts = " ".join(f"{l.name}={len(lane_asks[l.name])}" for l in cfg.lanes)
     with open(state_dir / "sweep.log", "a") as f:
         f.write(f"{now:%Y-%m-%dT%H:%M:%SZ} sweep {counts} done={sum(r.verdict == DONE for r in results)} "
-                f"stale={sum(r.verdict == STALE for r in results)} posted={len(messages)}\n")
+                f"stale={sum(r.verdict == STALE for r in results)} posted={delivered}\n")
         for l in log:
             f.write(f"{now:%Y-%m-%dT%H:%M:%SZ}   {l}\n")
-    return 0
+    return exit_code
+
+
+def local_rex_up(cfg: Config) -> bool:
+    """Is the local Rex server running? Asked with --autostart=false, so asking never starts one."""
+    if not cfg.board_config:
+        return False
+    try:
+        bcfg = rsb.load_config(cfg.board_config)
+        rsb.Rex(bcfg, None, time.monotonic() + 15).call("server.version")
+        return True
+    except rsb.BoardError:
+        return False
+
+
+def write_report(path: Path, report: str, cfg: Config) -> None:
+    """Write the report, but never over an asks file or any file that isn't an earlier report."""
+    target = Path(os.path.abspath(path))
+    asks = {Path(os.path.abspath(l.asks)) for l in cfg.lanes}
+    if target in asks or target.suffix != ".md":
+        raise SystemExit(f"ask-sweep: refusing to write the report to {path} (an asks file, or not .md)")
+    if target.exists() or target.is_symlink():
+        if target.is_symlink() or not target.is_file() or not target.read_text(errors="replace").startswith("# Ask sweep"):
+            raise SystemExit(f"ask-sweep: refusing to overwrite {path}: it isn't an earlier ask-sweep report")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(report)
 
 
 def main(argv: list[str] | None = None) -> int:

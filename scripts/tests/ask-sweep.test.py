@@ -28,25 +28,28 @@ def iso(d):
     return d.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
 
-# Two shapes of draft-creation results seen in real logs.
-def log_info_after(at, draft, chan, name):
+# Two shapes of draft-creation results seen in real logs (codemode calling the Slack MCP draft tool).
+def log_info_after(at, draft, chan, name, tool="codemode"):
     inner = json.dumps({"channel_link": f"https://x.slack.com/archives/{chan}", "draft_id": draft,
-                        "channel_info": {"channel_id": chan, "name": name, "is_dm": True}})
+                        "channel_info": {"channel_id": chan, "name": name, "is_dm": True},
+                        "result": "Draft created. The user can review, edit, and send it."})
     return json.dumps({"type": "message", "timestamp": iso(at),
-                       "message": {"role": "toolResult", "content": [{"type": "text", "text": json.dumps({"x": inner})}]}})
+                       "message": {"role": "toolResult", "toolName": tool,
+                                   "content": [{"type": "text", "text": json.dumps({"x": inner})}]}})
 
 
 def log_link_before(at, draft, chan, thread=None):
     inner = json.dumps({"channel_link": f"https://x.slack.com/archives/{chan}", "widget_id": "w", "draft_id": draft})
     args = json.dumps({"channel_id": chan, "thread_ts": thread, "message": "hi"}) if thread else ""
     return json.dumps({"type": "message", "timestamp": iso(at),
-                       "message": {"role": "toolResult", "content": [{"type": "text", "text": inner}],
-                                   "details": {"calls": [{"name": "slack_send_message_draft", "args": args}]}}})
+                       "message": {"role": "toolResult", "toolName": "codemode", "content": [{"type": "text", "text": inner}],
+                                   "details": {"calls": [{"name": "mcp__x__slack_send_message_draft", "args": args}]}}})
 
 
-def log_row(at, row):
-    return json.dumps({"type": "message", "timestamp": iso(at), "message": {"role": "toolResult",
-                       "content": [{"type": "text", "text": row}]}})
+def log_row(at, row, lane="lane-a"):
+    """The lane PM writing a row into its _asks.md."""
+    return json.dumps({"type": "message", "timestamp": iso(at), "message": {"role": "assistant", "content": [
+        {"type": "toolCall", "name": "edit", "arguments": {"path": f"/v/{lane}/_asks.md", "newText": row}}]}})
 
 
 class UnitTests(unittest.TestCase):
@@ -62,6 +65,9 @@ class UnitTests(unittest.TestCase):
         self.assertEqual(sw.draft_destination(two, "Dr0AAAAAAAAA")["name"], "Dan")
         # A line that merely mentions the id (a grep, a note) isn't a creation result.
         self.assertIsNone(sw.draft_destination('rg -F "Dr0AAAAAAAAA" ~/.pi', "Dr0AAAAAAAAA"))
+        self.assertTrue(sw.is_draft_creation(log_info_after(NOW, "Dr0AAAAAAAAA", "D0DAN00001", "Dan")))
+        # The same text in a bash result (someone grepping the logs) doesn't count.
+        self.assertFalse(sw.is_draft_creation(log_info_after(NOW, "Dr0AAAAAAAAA", "D0DAN00001", "Dan", tool="bash")))
 
     def test_pr_refs(self):
         cfg = config_obj(repos={"partnerrepo": "partner/partnerrepo"})
@@ -80,6 +86,7 @@ class UnitTests(unittest.TestCase):
         self.assertEqual(sw.decide(2, 2, 0, 0, []), sw.DONE)
         self.assertEqual(sw.decide(1, 2, 0, 0, []), sw.STALE)
         self.assertEqual(sw.decide(0, 0, 1, 1, []), sw.DONE)
+        self.assertEqual(sw.decide(0, 1, 1, 1, []), sw.STALE)      # task done but its draft unsent: not done
         self.assertEqual(sw.decide(0, 1, 0, 0, [stale]), sw.STALE)
         self.assertIsNone(sw.decide(0, 1, 0, 1, [info]))
 
@@ -115,6 +122,8 @@ args = sys.argv[1:]
 open(os.environ["FAKE_LOG"], "a").write(json.dumps({"bin": "todoist", "args": args}) + "\n")
 assert args[0] == "get", args
 sc = json.load(open(os.environ["FAKE_SCENARIO"]))
+if args[1] not in sc["todoist"]:
+    print("Todoist API error 500", file=sys.stderr); sys.exit(1)
 print(json.dumps(sc["todoist"][args[1]]))
 '''
 
@@ -143,6 +152,8 @@ if method == "server.version": print("{}")
 elif method == "session.list":
     print(json.dumps({"sessions": [{"session_id": s, "label": s} for s in sorted({t[0] for t in tabs})]}))
 elif method == "session.view":
+    if params["session_id"] == sc.get("fail_view"):
+        print("boom", file=sys.stderr); sys.exit(1)
     ws = [{"window_id": f"w{n}", "label": t[1], "layers": [{"blocks": [{"block_id": f"b{n}", "host_id": "h"}]}]}
           for n, t in enumerate(tabs) if t[0] == params["session_id"]]
     print(json.dumps({"windows": ws}))
@@ -266,6 +277,81 @@ class RunTests(unittest.TestCase):
         self.assertEqual({a[0] for a in self.calls("todoist")}, {"get"})
         self.assertTrue(all(a[:2] in (["pr", "view"], ["repo", "list"]) for a in self.calls("gh")))
         self.assertIn("sweep lane-a=5 lane-b=0 done=2 stale=2 posted=4", (self.d / "state" / "sweep.log").read_text())
+
+    def test_threaded_draft_needs_a_reply_in_its_thread(self):
+        # Noah posts top-level in Kim's DM: not the threaded draft.
+        self.scenario["slack"]["D0KIMX0001"].append({"user": NOAH, "ts": f"{(NOW - dt.timedelta(hours=1)).timestamp():.6f}",
+                                                     "text": "unrelated"})
+        (self.d / "scenario.json").write_text(json.dumps(self.scenario))
+        self.assertNotRegex(self.run_sweep("--dry-run").stdout, r"P-4 .*Noah posted")
+        self.scenario["slack"]["D0KIMX0001"].append({"user": NOAH, "ts": f"{(NOW - dt.timedelta(minutes=30)).timestamp():.6f}",
+                                                     "text": "the correction", "thread": "1700000000.000100"})
+        (self.d / "scenario.json").write_text(json.dumps(self.scenario))
+        self.assertRegex(self.run_sweep("--dry-run").stdout, r"\| P-4 \| open \| done \|.*Noah posted in Kim Example \(thread\)")
+
+    def test_partial_signals_are_not_done(self):
+        rows = self.asks_text.replace("| P-3 | Rotate the key | lane-a › PM | stays | none | open (Todoist 6aaaaaaaaaaaaaaa) |",
+                                      "| P-3 | Rotate the key, then send `Dr0DDDDDDDDD` | lane-a › PM | stays | none | open (Todoist 6aaaaaaaaaaaaaaa) |")
+        self.asks.write_text(rows)
+        with open(self.d / "sessions" / "s1" / "a.jsonl", "a") as f:
+            f.write(log_info_after(NOW - dt.timedelta(hours=7), "Dr0DDDDDDDDD", "D0ZED00001", "Zed Example") + "\n")
+        self.assertRegex(self.run_sweep("--dry-run").stdout, r"\| P-3 \| .* \| stale \|")
+
+    def test_pr_signals_need_a_filing_time_and_ignore_noah_any_case(self):
+        self.scenario["prs"]["Org/widgets#10"]["reviews"] = [{"author": {"login": "NOAH"}, "state": "COMMENTED",
+                                                             "submittedAt": iso(NOW)}]
+        (self.d / "scenario.json").write_text(json.dumps(self.scenario))
+        self.assertRegex(self.run_sweep("--dry-run").stdout, r"\| P-2 \| open \| — \|")
+        # No filing time in the logs: PRs aren't judged.
+        (self.d / "sessions" / "s1" / "a.jsonl").write_text("")
+        self.assertIn("PRs not checked", self.run_sweep("--dry-run").stdout)
+
+    def test_partly_read_rex_gives_no_tab_signals(self):
+        self.scenario["tabs"].append(["broken", "x", iso(NOW)])
+        self.scenario["fail_view"] = "broken"
+        (self.d / "scenario.json").write_text(json.dumps(self.scenario))
+        out = self.run_sweep("--dry-run").stdout
+        self.assertNotIn("no tab named", out)
+        self.assertIn("only partly read", out)
+
+    def test_report_never_overwrites_asks_or_other_files(self):
+        r = self.run_sweep("--dry-run", "--report", str(self.asks))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.asks.read_text(), self.asks_text)
+        other = self.d / "notes.md"
+        other.write_text("keep\n")
+        self.assertNotEqual(self.run_sweep("--dry-run", "--report", str(other)).returncode, 0)
+        self.assertEqual(other.read_text(), "keep\n")
+        rep = self.d / "out" / "report.md"
+        self.assertEqual(self.run_sweep("--dry-run", "--report", str(rep)).returncode, 0)
+        self.assertEqual(self.run_sweep("--dry-run", "--report", str(rep)).returncode, 0)   # its own report: fine
+
+    def test_failed_post_exits_nonzero_and_is_retried(self):
+        (self.d / "bin" / "pm-inbox").write_text("#!/usr/bin/env bash\nexit 1\n")
+        self.assertEqual(self.run_sweep().returncode, 1)
+        self.assertIn("posted=0", (self.d / "state" / "sweep.log").read_text())
+        (self.d / "bin" / "pm-inbox").write_text(FAKE_PM_INBOX)
+        self.assertEqual(self.run_sweep().returncode, 0)
+        self.assertEqual(len(self.inbox.read_text().splitlines()), 4)
+
+    def test_source_failure_and_recovery_dont_repost(self):
+        self.assertEqual(self.run_sweep().returncode, 0)
+        n = len(self.inbox.read_text().splitlines())
+        self.scenario["todoist"] = {}                       # todoist breaks: P-3 evidence disappears
+        (self.d / "scenario.json").write_text(json.dumps(self.scenario))
+        self.run_sweep()
+        self.scenario["todoist"] = {"6aaaaaaaaaaaaaaa": {"checked": True, "completed_at": iso(NOW)}}
+        (self.d / "scenario.json").write_text(json.dumps(self.scenario))
+        self.run_sweep()
+        self.assertEqual(len(self.inbox.read_text().splitlines()), n)
+
+    def test_no_post_when_local_rex_is_down(self):
+        cfg = json.loads((self.d / "board.json").read_text())
+        cfg["rex_bin"] = "/nonexistent/rex"
+        (self.d / "board.json").write_text(json.dumps(cfg))
+        self.assertEqual(self.run_sweep().returncode, 1)
+        self.assertFalse(self.inbox.exists())
+        self.assertIn("local Rex isn't running", (self.d / "state" / "sweep.log").read_text())
 
     def test_all_rows_replay_needs_dry_run(self):
         self.assertEqual(self.run_sweep("--all-rows").returncode, 2)

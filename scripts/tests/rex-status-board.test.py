@@ -208,6 +208,10 @@ class ClassifyTests(unittest.TestCase):
 
     def test_waiting(self):
         self.assertEqual(self.classify(tab(rex_state="blocked", rex_kind="question")).state, rsb.STATE_WAITING)
+        for kind in ("permission", "auth"):
+            self.assertEqual(self.classify(tab(rex_state="blocked", rex_kind=kind)).state, rsb.STATE_WAITING)
+        t = self.classify(tab(rex_state="blocked", rex_kind=None, last_activity=NOW))   # no prompt kind: not proof
+        self.assertEqual((t.state, t.note), (rsb.STATE_IDLE, "Rex: blocked, no prompt kind given"))
         self.assertEqual(self.classify(tab(), asks=[self.ask("lane-a › Task A")]).state, rsb.STATE_WAITING)
         self.assertEqual(self.classify(tab(), asks=[self.ask("lane-a › Task A", "answered")]).state, rsb.STATE_IDLE)
         # Only an open ask or a real Rex prompt: a WAITING marker or a question on screen is not Waiting.
