@@ -6,6 +6,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -28,28 +29,32 @@ def iso(d):
     return d.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
 
-# Two shapes of draft-creation results seen in real logs (codemode calling the Slack MCP draft tool).
-def log_info_after(at, draft, chan, name, tool="codemode"):
+# Draft-creation results as real logs have them: a codemode tool result whose
+# details record the Slack draft-tool calls (args as a JSON string).
+def creation_line(at, results, calls, tool="codemode"):
+    return json.dumps({"type": "message", "timestamp": iso(at), "message": {
+        "role": "toolResult", "toolName": tool, "content": [{"type": "text", "text": json.dumps(results)}],
+        "details": {"calls": [{"name": "mcp__x__slack_send_message_draft",
+                               "args": json.dumps({"channel_id": c, "thread_ts": th, "message": "hi"} if th
+                                                  else {"channel_id": c, "message": "hi"})} for c, th in calls]}}})
+
+
+def log_info_after(at, draft, chan, name, tool="codemode", thread=None):
     inner = json.dumps({"channel_link": f"https://x.slack.com/archives/{chan}", "draft_id": draft,
                         "channel_info": {"channel_id": chan, "name": name, "is_dm": True},
                         "result": "Draft created. The user can review, edit, and send it."})
-    return json.dumps({"type": "message", "timestamp": iso(at),
-                       "message": {"role": "toolResult", "toolName": tool,
-                                   "content": [{"type": "text", "text": json.dumps({"x": inner})}]}})
+    return creation_line(at, {"x": inner}, [(chan, thread)], tool)
 
 
 def log_link_before(at, draft, chan, thread=None):
     inner = json.dumps({"channel_link": f"https://x.slack.com/archives/{chan}", "widget_id": "w", "draft_id": draft})
-    args = json.dumps({"channel_id": chan, "thread_ts": thread, "message": "hi"}) if thread else ""
-    return json.dumps({"type": "message", "timestamp": iso(at),
-                       "message": {"role": "toolResult", "toolName": "codemode", "content": [{"type": "text", "text": inner}],
-                                   "details": {"calls": [{"name": "mcp__x__slack_send_message_draft", "args": args}]}}})
+    return creation_line(at, {"x": inner}, [(chan, thread)])
 
 
-def log_row(at, row, lane="lane-a"):
+def log_row(at, row, folder):
     """The lane PM writing a row into its _asks.md."""
     return json.dumps({"type": "message", "timestamp": iso(at), "message": {"role": "assistant", "content": [
-        {"type": "toolCall", "name": "edit", "arguments": {"path": f"/v/{lane}/_asks.md", "newText": row}}]}})
+        {"type": "toolCall", "name": "edit", "arguments": {"path": f"{folder}/_asks.md", "newText": row}}]}})
 
 
 class UnitTests(unittest.TestCase):
@@ -59,8 +64,9 @@ class UnitTests(unittest.TestCase):
         b = sw.draft_destination(log_link_before(NOW, "Dr0BBBBBBBBB", "D0KIMX0001"), "Dr0BBBBBBBBB")
         self.assertEqual((b["channel"], b["name"]), ("D0KIMX0001", None))
         # Two drafts made by one call: each keeps its own conversation.
-        two = json.dumps({"dan": json.dumps({"draft_id": "Dr0AAAAAAAAA", "channel_info": {"channel_id": "D0DAN00001", "name": "Dan"}}),
-                          "brian": json.dumps({"draft_id": "Dr0CCCCCCCCC", "channel_info": {"channel_id": "D0BRI00001", "name": "Brian"}})})
+        two = creation_line(NOW, {"dan": json.dumps({"draft_id": "Dr0AAAAAAAAA", "channel_info": {"channel_id": "D0DAN00001", "name": "Dan"}}),
+                                  "brian": json.dumps({"draft_id": "Dr0CCCCCCCCC", "channel_info": {"channel_id": "D0BRI00001", "name": "Brian"}})},
+                            [("D0DAN00001", None), ("D0BRI00001", None)])
         self.assertEqual(sw.draft_destination(two, "Dr0CCCCCCCCC")["name"], "Brian")
         self.assertEqual(sw.draft_destination(two, "Dr0AAAAAAAAA")["name"], "Dan")
         # A line that merely mentions the id (a grep, a note) isn't a creation result.
@@ -68,6 +74,22 @@ class UnitTests(unittest.TestCase):
         self.assertTrue(sw.is_draft_creation(log_info_after(NOW, "Dr0AAAAAAAAA", "D0DAN00001", "Dan")))
         # The same text in a bash result (someone grepping the logs) doesn't count.
         self.assertFalse(sw.is_draft_creation(log_info_after(NOW, "Dr0AAAAAAAAA", "D0DAN00001", "Dan", tool="bash")))
+        # A search tool quoting a creation result (no draft-tool call recorded) doesn't count.
+        quote = json.dumps({"type": "message", "timestamp": iso(NOW), "message": {"role": "toolResult", "toolName": "codemode",
+                            "content": [{"type": "text", "text": json.dumps({"draft_id": "Dr0AAAAAAAAA", "channel_info": {
+                                "channel_id": "D0DAN00001"}, "note": "slack_send_message_draft"})}]}})
+        self.assertIsNone(sw.draft_destination(quote, "Dr0AAAAAAAAA"))
+        # Two drafts to one DM in different threads: can't be told apart, so ambiguous (flag only).
+        amb = creation_line(NOW, {"a": json.dumps({"draft_id": "Dr0EEEEEEEEE", "channel_info": {"channel_id": "D0ONE00001", "name": "One"}}),
+                                  "b": json.dumps({"draft_id": "Dr0FFFFFFFFF", "channel_info": {"channel_id": "D0ONE00001", "name": "One"}})},
+                            [("D0ONE00001", "1700000000.000001"), ("D0ONE00001", "1700000000.000002")])
+        self.assertTrue(sw.draft_destination(amb, "Dr0EEEEEEEEE")["ambiguous"])
+
+    def test_writes_lane_asks_is_exact(self):
+        self.assertTrue(sw.writes_lane_asks(json.dumps({"path": "/v/team/_asks.md"}), "/v/team"))
+        self.assertFalse(sw.writes_lane_asks(json.dumps({"path": "/v/example-team/_asks.md"}), "/v/team"))
+        self.assertTrue(sw.writes_lane_asks(json.dumps({"command": "cd /v/team && sed -i s/x/y/ _asks.md"}), "/v/team"))
+        self.assertFalse(sw.writes_lane_asks(json.dumps({"command": "cd /v/team-b && sed -i s/x/y/ _asks.md"}), "/v/team"))
 
     def test_pr_refs(self):
         cfg = config_obj(repos={"partnerrepo": "partner/partnerrepo"})
@@ -145,6 +167,8 @@ args = sys.argv[1:]
 open(os.environ["FAKE_LOG"], "a").write(json.dumps({"bin": "rex", "args": args}) + "\n")
 assert "--autostart=false" in args
 sc = json.load(open(os.environ["FAKE_SCENARIO"]))
+if "inspect" in args:
+    print("{}"); sys.exit()
 i = args.index("api"); method = args[i + 2]
 params = json.loads(args[i + 3]) if len(args) > i + 3 else {}
 tabs = sc["tabs"]
@@ -160,7 +184,7 @@ elif method == "session.view":
 elif method == "block.method":
     assert params["method"] in ("program_status", "process"), params   # never screens
     n = int(params["block_id"][1:])
-    print(json.dumps({"records": [{"state": "done", "app": "pi", "updated_at": tabs[n][2]}]}))
+    print(json.dumps({"records": [{"state": "done", "app": "pi", "updated_at": tabs[n][2]}] if tabs[n][2] else []}))
 '''
 
 FAKE_PM_INBOX = r'''#!/usr/bin/env bash
@@ -194,10 +218,11 @@ class RunTests(unittest.TestCase):
         self.asks.write_text(self.asks_text)
         logs = d / "sessions" / "s1"
         logs.mkdir(parents=True)
+        folder = str(self.asks.parent)
         (logs / "a.jsonl").write_text("\n".join([
-            log_row(filed, "| P-1 | Send your drafts | lane-a › PM |"),
-            log_row(filed, "| P-2 | Keep the comment |"), log_row(filed, "| P-3 | Rotate |"),
-            log_row(filed, "| P-4 | Send the Kim draft |"), log_row(filed, "| P-5 | Nothing |"),
+            log_row(filed, "| P-1 | Send your drafts | lane-a › PM |", folder),
+            log_row(filed, "| P-2 | Keep the comment |", folder), log_row(filed, "| P-3 | Rotate |", folder),
+            log_row(filed, "| P-4 | Send the Kim draft |", folder), log_row(filed, "| P-5 | Nothing |", folder),
             log_info_after(drafted, "Dr0AAAAAAAAA", "D0DAN00001", "Dan Example"),
             log_info_after(drafted, "Dr0CCCCCCCCC", "D0BRI00001", "Brian Example"),
             log_link_before(drafted, "Dr0BBBBBBBBB", "D0KIMX0001", thread="1700000000.000100"),
@@ -314,17 +339,38 @@ class RunTests(unittest.TestCase):
         self.assertNotIn("no tab named", out)
         self.assertIn("only partly read", out)
 
-    def test_report_never_overwrites_asks_or_other_files(self):
-        r = self.run_sweep("--dry-run", "--report", str(self.asks))
-        self.assertNotEqual(r.returncode, 0)
+    def test_report_goes_only_to_its_own_folder(self):
+        self.assertEqual(self.run_sweep("--dry-run", "--report", str(self.asks)).returncode, 2)   # no such option
         self.assertEqual(self.asks.read_text(), self.asks_text)
-        other = self.d / "notes.md"
-        other.write_text("keep\n")
-        self.assertNotEqual(self.run_sweep("--dry-run", "--report", str(other)).returncode, 0)
-        self.assertEqual(other.read_text(), "keep\n")
-        rep = self.d / "out" / "report.md"
-        self.assertEqual(self.run_sweep("--dry-run", "--report", str(rep)).returncode, 0)
-        self.assertEqual(self.run_sweep("--dry-run", "--report", str(rep)).returncode, 0)   # its own report: fine
+        self.assertEqual(self.run_sweep().returncode, 0)
+        self.assertTrue((self.d / "state" / "report.md").read_text().startswith("# Ask sweep"))
+
+    def test_pm_inbox_runs_rex_without_autostart(self):
+        (self.d / "bin" / "pm-inbox").write_text("#!/usr/bin/env bash\nrex session inspect admin --json >/dev/null 2>&1; "
+                                                  "printf '%s\\n' \"$*\" >> \"$FAKE_INBOX\"\n")
+        self.assertEqual(self.run_sweep().returncode, 0)
+        inspects = [a for a in self.calls("rex") if a[-4:-2] == ["session", "inspect"] or "inspect" in a]
+        self.assertTrue(inspects)
+        self.assertTrue(all("--autostart=false" in a for a in inspects))
+
+    def test_each_post_is_saved_before_the_next(self):
+        # pm-inbox succeeds once, then fails: the first post must already be on record.
+        (self.d / "bin" / "pm-inbox").write_text(
+            "#!/usr/bin/env bash\nif [ -e \"$FAKE_INBOX\" ]; then exit 1; fi\nprintf '%s\\n' \"$*\" >> \"$FAKE_INBOX\"\n")
+        self.assertEqual(self.run_sweep().returncode, 1)
+        posted = json.loads((self.d / "state" / "state.json").read_text())["posted"]
+        self.assertEqual(len(posted), 1)
+        (self.d / "bin" / "pm-inbox").write_text(FAKE_PM_INBOX)
+        self.assertEqual(self.run_sweep().returncode, 0)
+        self.assertEqual(len(self.inbox.read_text().splitlines()), 4)   # 1 + the 3 not yet sent; no repeat
+
+    def test_unread_machine_and_unknown_status_give_no_tab_signals(self):
+        rows = self.asks_text.replace("| lane-a › Gone tab |", "| mac:lane-a › Gone tab |")
+        self.asks.write_text(rows)
+        self.assertNotIn("no tab named", self.run_sweep("--dry-run").stdout)   # mac isn't read
+        self.scenario["tabs"] = [["lane-a", "PM", None]]                       # no status time: not idle evidence
+        (self.d / "scenario.json").write_text(json.dumps(self.scenario))
+        self.assertNotIn("idle since", self.run_sweep("--dry-run").stdout)
 
     def test_failed_post_exits_nonzero_and_is_retried(self):
         (self.d / "bin" / "pm-inbox").write_text("#!/usr/bin/env bash\nexit 1\n")
@@ -352,6 +398,17 @@ class RunTests(unittest.TestCase):
         self.assertEqual(self.run_sweep().returncode, 1)
         self.assertFalse(self.inbox.exists())
         self.assertIn("local Rex isn't running", (self.d / "state" / "sweep.log").read_text())
+
+    def test_filed_time_from_a_cd_into_the_lane_folder(self):
+        folder = str(self.asks.parent)
+        line = json.dumps({"type": "message", "timestamp": iso(NOW - dt.timedelta(hours=9)), "message": {
+            "role": "assistant", "content": [{"type": "toolCall", "name": "bash", "arguments": {
+                "command": f"cd {folder} && python3 - <<EOF\\np='_asks.md'\\nrow='| P-5 | Nothing |'\\nEOF"}}]}})
+        with open(self.d / "sessions" / "s1" / "a.jsonl", "a") as f:
+            f.write(line + "\n")
+        out = self.run_sweep("--dry-run").stdout
+        filed = sw.fmt_et(NOW - dt.timedelta(hours=9), sw.ZoneInfo("America/New_York"))
+        self.assertRegex(out, r"\| P-5 \| open \| — \| " + re.escape(filed) + " \|")
 
     def test_all_rows_replay_needs_dry_run(self):
         self.assertEqual(self.run_sweep("--all-rows").returncode, 2)

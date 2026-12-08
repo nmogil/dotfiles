@@ -962,7 +962,8 @@ def classify(t: Tab, cfg: Config, now: dt.datetime, asks: list[Ask], markers: li
         t.note = (f"{waiting_marker.path.name}: {waiting_marker.first_line}" if waiting_marker
                   else "Rex: blocked, no prompt kind given" if t.rex_state == "blocked" else (t.last_line or ""))
         quiet_since = t.last_activity or t.first_seen
-        if quiet_since is not None and now - quiet_since >= dt.timedelta(hours=cfg.stale_hours):
+        if (quiet_since is not None and now - quiet_since >= dt.timedelta(hours=cfg.stale_hours)
+                and t.rex_state != "blocked"):   # a bare "blocked" may still be a prompt: keep it in view
             t.state = STATE_STALE
 
 

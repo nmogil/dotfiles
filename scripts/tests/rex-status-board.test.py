@@ -253,6 +253,7 @@ class ClassifyTests(unittest.TestCase):
         # No activity ever seen: stale once the board has known the tab 48h.
         self.assertEqual(self.classify(tab(last_activity=None, first_seen=old)).state, rsb.STATE_STALE)
         self.assertEqual(self.classify(tab(last_activity=None, first_seen=NOW)).state, rsb.STATE_IDLE)
+        self.assertEqual(self.classify(tab(rex_state="blocked", last_activity=old)).state, rsb.STATE_IDLE)
         # Only idle tabs go stale: an open ask keeps it Waiting however old.
         self.assertEqual(self.classify(tab(last_activity=old), asks=[self.ask("lane-a › Task A")]).state, rsb.STATE_WAITING)
 

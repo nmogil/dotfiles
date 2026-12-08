@@ -13,11 +13,11 @@ runs it every 20 minutes.
 | A Slack draft was sent | For each draft id in the row (`Dr…`), the conversation it was created in, then a message from Noah there since the draft was created. A draft made in a thread needs his reply in that thread; a top-level one, a top-level message | Pi session logs (where and when the draft was created); Slack `conversations.history` / `conversations.replies` as Noah |
 | A Todoist task is done | `Todoist <id>` in the row: completed, deleted or still open | `todoist get` |
 | A PR moved | `<repo> #N` (or `#N/#M`) in the row: merged, closed, or reviewed by someone other than Noah since the ask was filed. Not judged when the filing time isn't known | `gh pr view` |
-| The tab is gone or idle | The row's `from` tab: no longer exists, or every pane idle for `tab_idle_hours` (48). Skipped for the run unless every session was read | Rex `session.list` / `session.view` / `program_status` (no screens) |
+| The tab is gone or idle | The row's `from` tab: no longer exists, or every pane reports idle or done, with a time, for `tab_idle_hours` (48). Only for a machine that was read in full this run | Rex `session.list` / `session.view` / `program_status` (no screens) |
 | Past its deadline | More than a day past the deadline | `_asks.md` |
 
-- **When an ask was filed:** the first log line with both its row (`| P-020 |`) and that lane's `<lane>/_asks.md` path, i.e. the PM writing it.
-- **Where a draft went:** the draft tool's own result in the logs (a codemode or MCP tool result that created a draft), which records the conversation's id, the person's name and any thread. Notes, greps and quotes of the same text don't count.
+- **When an ask was filed:** the first `edit`, `write` or `bash` call that writes its row (`| P-020 |`) into exactly that lane's `_asks.md` (its full path, or `cd <lane folder>` and then `_asks.md`).
+- **Where a draft went:** the codemode result that created the draft. Its text names the draft's conversation, which must match one of the draft-tool calls recorded in the same result; that call gives the thread. Notes, greps, searches and quotes of the same text don't count. Two drafts to one conversation in different threads can't be told apart; they only flag.
 - **No destination in the logs:** the DM is found by the one person the row names ("send Robin draft", "DM with Kim"). That match is weaker: only messages after the ask was filed count, and it can only flag the ask, never close it.
 - Noah's Slack token can't list or search DMs (`im:read` and `search:read` are missing), so the logs are the map.
 
@@ -32,20 +32,20 @@ before (a new draft sent, a new review), or when it goes from stale to done.
 A source that fails for a run and then recovers doesn't re-send anything.
 A post that fails is retried next run, and the run exits 1.
 
-It posts only while the local Rex server is running. pm-inbox looks the PM's
-tab up with `rex` and doesn't pass `--autostart=false`, so with no server
-that lookup could start one; the post is held until the next run instead.
+pm-inbox looks the PM's tab up with a plain `rex` call, which would start a
+Rex server if none were running. The sweep runs pm-inbox with a `rex` shim
+first on its PATH that always adds `--autostart=false`, and posts only while
+the local Rex server answers. Each delivery is saved before the next one, so
+an interrupted run never re-sends what already went out.
 
-The report lists every open row with what was checked. `--report PATH` writes
-it to a `.md` file. It never writes over an asks file, or over anything that
-isn't an earlier ask-sweep report.
+The report lists every open row with what was checked. A real run writes it
+to `~/.local/state/ask-sweep/report.md` and nowhere else; `--dry-run` prints it.
 
 ## Run it
 
 ```sh
 ask-sweep --dry-run                    # report and what would be posted; posts nothing, keeps no state
 ask-sweep --dry-run --all-rows         # also check closed rows: what it would have said earlier
-ask-sweep --dry-run --report out.md    # also write the report to a file
 ask-sweep --check-config
 ```
 

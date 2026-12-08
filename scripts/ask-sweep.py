@@ -216,11 +216,12 @@ class SessionLogs:
                             out.append(p)
         return out
 
-    def prime(self, ask_keys: dict[str, str], draft_ids: set[str]) -> None:
+    def prime(self, ask_keys: dict[str, str], draft_ids: set[str], lane_dirs: dict[str, str] | None = None) -> None:
         """ask_keys: {lane/id: id}. Scans only for what isn't cached yet.
 
-        Filed time: the earliest log line that has both the row (`| P-020 |`)
-        and that lane's `<lane>/_asks.md` path, i.e. the PM writing it.
+        Filed time: the earliest log line that has the row (`| P-020 |`),
+        `_asks.md`, and that lane's `<lane>/_asks.md` or its folder's full path
+        (a PM may `cd` into the folder first), i.e. the PM writing it.
         Draft destination: only a draft tool's own result (a codemode or MCP
         tool result that created a draft), never a note, grep or quote."""
         need_asks = {k: v for k, v in ask_keys.items() if k not in self.cache["filed"]}
@@ -242,13 +243,14 @@ class SessionLogs:
             with contextlib.suppress(OSError):
                 with open(f, errors="replace") as fh:
                     for line in fh:
-                        if "| " in line and "_asks.md" in line:
-                            for k, i in need_asks.items():
-                                lane = k.split("/", 1)[0]
-                                if f"| {i} |" in line and f"{lane}/_asks.md" in line:
-                                    at = line_time(line)
-                                    if at and (k not in filed or at < filed[k]):
-                                        filed[k] = at
+                        if "| " in line and "_asks.md" in line and '"toolCall"' in line:
+                            for args in tool_call_args(line):
+                                for k, i in need_asks.items():
+                                    lane = k.split("/", 1)[0]
+                                    if f"| {i} |" in args and writes_lane_asks(args, (lane_dirs or {}).get(lane)):
+                                        at = line_time(line)
+                                        if at and (k not in filed or at < filed[k]):
+                                            filed[k] = at
                         if need_drafts and is_draft_creation(line):
                             for d in need_drafts:
                                 if d in line:
@@ -296,43 +298,61 @@ INFO_AFTER_RE = r"""[^{}]{0,40}channel_info[\\":{ ]*channel_id[\\": ]*([CDG][A-Z
 # Before the draft id: "channel_link":"https://…/archives/D…","widget_id":"…","draft_id":"Dr…"
 LINK_BEFORE_RE = re.compile(r"""/archives/([CDG][A-Z0-9]{6,})(?:(?!draft_id).){0,200}draft_id[\\": ]*$""")
 INFO_RE_TEXT = r"""channel_info[\\":{ ]*channel_id[\\": ]*([CDG][A-Z0-9]{6,})[\\", ]*name[\\": ]*([^\\"\n]{1,60})"""
-THREAD_NEAR_RE = re.compile(r"""thread_ts[\\": ]*(\d{10}\.\d{6})""")
 
 
-def is_draft_creation(line: str) -> bool:
-    """A tool result from creating a Slack draft: codemode or an MCP/Slack tool, not bash/read/search."""
-    if "draft_id" not in line or not ("slack_send_message_draft" in line or "Draft created" in line):
-        return False
+ARG_CHANNEL_RE = re.compile(r'"channel_id"\s*:\s*"([CDG][A-Z0-9]{6,})"')
+ARG_THREAD_RE = re.compile(r'"thread_ts"\s*:\s*"(\d{10}\.\d{6})"')
+
+
+def draft_calls(line: str) -> list[dict[str, Any]] | None:
+    """The Slack draft-tool calls a codemode result records, as [{channel, thread}], or None if it isn't one."""
+    if "draft_id" not in line or "slack_send_message_draft" not in line:
+        return None
     try:
         msg = json.loads(line).get("message") or {}
     except json.JSONDecodeError:
-        return False
-    tool = str(msg.get("toolName") or "")
-    return msg.get("role") == "toolResult" and (tool == "codemode" or tool.startswith("mcp") or "slack" in tool)
+        return None
+    if msg.get("role") != "toolResult" or msg.get("toolName") != "codemode":
+        return None
+    calls = []
+    for c in (msg.get("details") or {}).get("calls") or []:
+        if not str(c.get("name", "")).endswith("slack_send_message_draft"):
+            continue
+        args = c.get("args") if isinstance(c.get("args"), str) else json.dumps(c.get("args") or {})
+        ch, th = ARG_CHANNEL_RE.search(args), ARG_THREAD_RE.search(args)
+        if ch:
+            calls.append({"channel": ch.group(1), "thread": th.group(1) if th else None})
+    return calls or None
+
+
+def is_draft_creation(line: str) -> bool:
+    return draft_calls(line) is not None
 
 
 def draft_destination(line: str, draft_id: str) -> dict[str, Any] | None:
-    """Where a Slack draft was created, from a log line holding the draft tool's result.
+    """Where a Slack draft was created, from the codemode result that created it.
 
-    Two result shapes are known: channel_info right after the draft id, or the
-    channel_link right before it. A line with several drafts (one call made
-    two) only ever pairs a draft with its own neighbour."""
-    if "draft_id" not in line:
+    The result names the draft's conversation next to its id (channel_info
+    right after it, or the channel link right before it), and that must match
+    one of the draft-tool calls in the same result, which gives the thread.
+    If two calls went to the same conversation in different threads, the
+    draft can't be told apart: it's marked ambiguous and can only flag."""
+    calls = draft_calls(line)
+    if not calls:
         return None
     for m in re.finditer(re.escape(draft_id), line):
         after = re.match(INFO_AFTER_RE, line[m.end():m.end() + 400])
         before = LINK_BEFORE_RE.search(line[max(0, m.start() - 400):m.start()])
-        if after or before:
-            chan = after.group(1) if after else before.group(1)
-            name = after.group(2) if after and after.group(2) else None
-            # The draft call's own arguments, if logged nearby, carry its thread.
-            thread = None
-            for th in THREAD_NEAR_RE.finditer(line):
-                ctx = line[max(0, th.start() - 200):th.start()]
-                if chan in ctx:
-                    thread = th.group(1)
-                    break
-            return {"channel": chan, "name": name, "thread": thread}
+        if not (after or before):
+            continue
+        chan = after.group(1) if after else before.group(1)
+        mine = [c for c in calls if c["channel"] == chan]
+        if not mine:
+            return None
+        threads = {c["thread"] for c in mine}
+        name = after.group(2) if after and after.group(2) else None
+        return {"channel": chan, "name": name, "thread": next(iter(threads)) if len(threads) == 1 else None,
+                "ambiguous": len(threads) > 1}
     return None
 
 
@@ -343,6 +363,27 @@ def parse_iso(s: Any) -> dt.datetime | None:
         d = dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
         return d if d.tzinfo else d.replace(tzinfo=dt.timezone.utc)
     return None
+
+
+def tool_call_args(line: str) -> list[str]:
+    """The arguments of each tool call an assistant line makes, as JSON text."""
+    try:
+        msg = json.loads(line).get("message") or {}
+    except json.JSONDecodeError:
+        return []
+    if msg.get("role") != "assistant":
+        return []
+    return [json.dumps(c.get("arguments") or {}) for c in msg.get("content") or []
+            if isinstance(c, dict) and c.get("type") == "toolCall" and c.get("name") in ("edit", "write", "bash")]
+
+
+def writes_lane_asks(args: str, folder: str | None) -> bool:
+    """The call names exactly this lane's _asks.md: its full path, or `cd <folder>` and then _asks.md."""
+    if not folder:
+        return False
+    full = re.escape(folder + "/_asks.md")
+    cd = r"\bcd\s+" + re.escape(folder) + r"(?=[\s;&|]|\\n|$)"
+    return bool(re.search(full + r"(?![\w.-])", args) or (re.search(cd, args) and re.search(r"(?<![\w/.-])_asks\.md", args)))
 
 
 def line_time(line: str) -> dt.datetime | None:
@@ -366,7 +407,7 @@ def slack_signals(cfg: Config, ask, logs: SessionLogs, filed_at: dt.datetime | N
     sent = 0
     for d in dict.fromkeys(drafts):
         info = logs.draft(d)
-        by_name = False
+        by_name = bool(info and info.get("ambiguous"))   # ambiguous thread: flag only, like a name match
         if not info:
             info = dm_by_name(cfg, ask.ask, logs, filed_at)
             by_name = info is not None
@@ -513,14 +554,16 @@ def tab_signals(cfg: Config, ask, tabs: dict[tuple[str, str], list[Any]] | None,
     machine = machine or default_machine
     if " › " not in where:
         return []   # "lane PM" and other non-tab sources
+    if machine not in tabs.get("__hosts__", set()):
+        return []   # that machine wasn't read (not configured, status-only, or unreachable)
     panes = tabs.get((machine, where))
     if not panes:
         return [Evidence(STALE, "rex", f"no tab named {machine}:{ask.from_.split('(')[0].strip()} (closed or renamed)",
                          key=f"rex:{machine}:{where}:gone")]
-    if any(p.rex_state in ("working", "blocked") or p.children_working or p.read_error for p in panes):
+    # Idle only on positive evidence: every pane reports idle or done, with a time.
+    if any(p.rex_state not in ("idle", "done") or p.children_working or p.read_error or not p.status_at for p in panes):
         return []
-    times = [p.status_at for p in panes if p.status_at]
-    last = max(times) if times else None
+    last = max(p.status_at for p in panes)
     if last and now - last >= dt.timedelta(hours=cfg.tab_idle_hours):
         return [Evidence(STALE, "rex", f"tab {panes[0].session} › {panes[0].tab} idle since {fmt_et(last, cfg.timezone)}",
                          last, key=f"rex:{machine}:{where}:idle")]
@@ -556,7 +599,7 @@ def read_tabs(cfg: Config, log: list[str]) -> tuple[dict[tuple[str, str], list[A
         log.append(f"board config: {e}")
         return None, ""
     hosts = [h for h in bcfg.hosts if not h.restricted]
-    tabs: dict[tuple[str, str], list[Any]] = {}
+    tabs: dict[Any, Any] = {"__hosts__": set()}
     for h in hosts:
         res = rsb.collect_host(bcfg, h)
         if res.offline or res.gaps:
@@ -565,6 +608,7 @@ def read_tabs(cfg: Config, log: list[str]) -> tuple[dict[tuple[str, str], list[A
             return None, ""
         for t in res.tabs:
             tabs.setdefault((h.name.lower(), rsb.norm_where(f"{t.session} › {t.tab}")), []).append(t)
+        tabs["__hosts__"].add(h.name.lower())
     return tabs, (hosts[0].name.lower() if hosts else "")
 
 
@@ -603,20 +647,43 @@ def render_report(results: list[Result], cfg: Config, now: dt.datetime, log: lis
     return "\n".join(out) + "\n"
 
 
-def post(lane: Lane, line: str) -> str | None:
-    argv = [str(expand(lane.pm_inbox))] + (["--to", lane.pm_to] if lane.pm_to else []) + ["ask-sweep", line]
-    try:
-        p = subprocess.run(argv, capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
-        return None if p.returncode == 0 else f"pm-inbox failed for {lane.name}"
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        return f"pm-inbox failed for {lane.name}"
+def post(lane: Lane, line: str, cfg: Config) -> str | None:
+    """Hand one line to pm-inbox.
+
+    pm-inbox looks the PM's tab up with a plain `rex` call, which by default
+    starts a Rex server if none is running. It runs here with a `rex` shim
+    first on PATH that always adds --autostart=false, so it never can."""
+    real_rex = rex_binary(cfg)
+    with tempfile.TemporaryDirectory(prefix="ask-sweep-") as shim_dir:
+        shim = Path(shim_dir) / "rex"
+        shim.write_text(f"#!/bin/sh\nexec {json.dumps(real_rex)} --autostart=false \"$@\"\n")
+        shim.chmod(0o755)
+        env = dict(os.environ, PATH=f"{shim_dir}:{os.environ.get('PATH', '')}")
+        argv = [str(expand(lane.pm_inbox))] + (["--to", lane.pm_to] if lane.pm_to else []) + ["ask-sweep", line]
+        try:
+            p = subprocess.run(argv, capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL, env=env)
+            return None if p.returncode == 0 else f"pm-inbox failed for {lane.name}"
+        except (FileNotFoundError, subprocess.TimeoutExpired):
+            return f"pm-inbox failed for {lane.name}"
+
+
+def rex_binary(cfg: Config) -> str:
+    """The real rex the board uses, as an absolute path (the shim must not call itself)."""
+    name = "rex"
+    if cfg.board_config:
+        with contextlib.suppress(Exception):
+            name = rsb.load_config(cfg.board_config).rex_bin
+    if os.path.isabs(name):
+        return name
+    import shutil
+    return shutil.which(name) or "/usr/bin/rex"
 
 
 # ---------------------------------------------------------------------------
 # Main
 
 
-def sweep(cfg: Config, state_dir: Path, dry_run: bool, report_path: Path | None, all_rows: bool = False) -> int:
+def sweep(cfg: Config, state_dir: Path, dry_run: bool, all_rows: bool = False) -> int:
     now = dt.datetime.now(dt.timezone.utc)
     log: list[str] = []
     try:
@@ -629,7 +696,8 @@ def sweep(cfg: Config, state_dir: Path, dry_run: bool, report_path: Path | None,
         asks = rsb.read_asks(lane.asks, cfg.timezone, [])
         lane_asks[lane.name] = [a for a in asks if all_rows or a.status == "open"]
     all_drafts = {d for asks in lane_asks.values() for a in asks for d in DRAFT_RE.findall(a.ask + " " + a.status_text)}
-    logs.prime({f"{l}/{a.id}": a.id for l, asks in lane_asks.items() for a in asks}, all_drafts)
+    logs.prime({f"{l}/{a.id}": a.id for l, asks in lane_asks.items() for a in asks}, all_drafts,
+               {l.name: str(Path(os.path.abspath(l.asks)).parent) for l in cfg.lanes})
 
     known_repos: set[str] = set()
     if cfg.github_org:
@@ -653,8 +721,6 @@ def sweep(cfg: Config, state_dir: Path, dry_run: bool, report_path: Path | None,
             results.append(Result(lane.name, a, filed, ev, decide(sent, n_drafts, t_done, n_todos, ev)))
 
     report = render_report(results, cfg, now, log)
-    if report_path:
-        write_report(report_path, report, cfg)
     if dry_run:
         sys.stdout.write(report)
 
@@ -686,6 +752,8 @@ def sweep(cfg: Config, state_dir: Path, dry_run: bool, report_path: Path | None,
     exit_code = 0
     delivered = 0
     rex_up = local_rex_up(cfg)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    (state_dir / "report.md").write_text(report)   # the latest report, in the sweep's own folder only
     for lane, key, line, facts in messages:
         if not lane.pm_inbox:
             continue   # report only
@@ -695,7 +763,7 @@ def sweep(cfg: Config, state_dir: Path, dry_run: bool, report_path: Path | None,
             log.append(f"{key}: not posted: local Rex isn't running")
             exit_code = 1
             continue
-        err = post(lane, line)
+        err = post(lane, line, cfg)
         if err:
             log.append(f"{key}: {err}")
             exit_code = 1
@@ -705,12 +773,9 @@ def sweep(cfg: Config, state_dir: Path, dry_run: bool, report_path: Path | None,
         verdict = DONE if DONE in (prev.get("verdict"), next(r.verdict for r in results if f"{r.lane}/{r.ask.id}" == key)) else STALE
         posted[key] = {"verdict": verdict, "facts": sorted(set(prev.get("facts", [])) | set(facts)),
                        "at": now.isoformat()}
+        save_state(state_dir, state)   # after each delivery, so an interrupted run never re-sends it
     state["last_run"] = now.isoformat()
-    state_dir.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=".state.", dir=state_dir)
-    with os.fdopen(fd, "w") as f:
-        json.dump(state, f, indent=1)
-    os.replace(tmp, state_dir / "state.json")
+    save_state(state_dir, state)
     counts = " ".join(f"{l.name}={len(lane_asks[l.name])}" for l in cfg.lanes)
     with open(state_dir / "sweep.log", "a") as f:
         f.write(f"{now:%Y-%m-%dT%H:%M:%SZ} sweep {counts} done={sum(r.verdict == DONE for r in results)} "
@@ -718,6 +783,15 @@ def sweep(cfg: Config, state_dir: Path, dry_run: bool, report_path: Path | None,
         for l in log:
             f.write(f"{now:%Y-%m-%dT%H:%M:%SZ}   {l}\n")
     return exit_code
+
+
+def save_state(state_dir: Path, state: dict[str, Any]) -> None:
+    fd, tmp = tempfile.mkstemp(prefix=".state.", dir=state_dir)
+    with os.fdopen(fd, "w") as f:
+        json.dump(state, f, indent=1)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, state_dir / "state.json")
 
 
 def local_rex_up(cfg: Config) -> bool:
@@ -732,26 +806,12 @@ def local_rex_up(cfg: Config) -> bool:
         return False
 
 
-def write_report(path: Path, report: str, cfg: Config) -> None:
-    """Write the report, but never over an asks file or any file that isn't an earlier report."""
-    target = Path(os.path.abspath(path))
-    asks = {Path(os.path.abspath(l.asks)) for l in cfg.lanes}
-    if target in asks or target.suffix != ".md":
-        raise SystemExit(f"ask-sweep: refusing to write the report to {path} (an asks file, or not .md)")
-    if target.exists() or target.is_symlink():
-        if target.is_symlink() or not target.is_file() or not target.read_text(errors="replace").startswith("# Ask sweep"):
-            raise SystemExit(f"ask-sweep: refusing to overwrite {path}: it isn't an earlier ask-sweep report")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(report)
-
-
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="ask-sweep", description=__doc__.split("\n\n")[0])
     ap.add_argument("--config", type=Path, default=None)
     ap.add_argument("--state-dir", type=Path, default=DEFAULT_STATE_DIR)
     ap.add_argument("--dry-run", action="store_true",
                     help="print the report and what would go to pm-inbox; post nothing, keep no state")
-    ap.add_argument("--report", type=Path, default=None, help="also write the report here")
     ap.add_argument("--check-config", action="store_true", help="validate the config and exit")
     ap.add_argument("--all-rows", action="store_true",
                     help="with --dry-run: check closed rows too (replay: what the sweep would have said)")
@@ -769,7 +829,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args.dry_run:
         # Session-log facts are still cached in memory only.
-        return sweep(cfg, args.state_dir, True, args.report, all_rows=args.all_rows)
+        return sweep(cfg, args.state_dir, True, all_rows=args.all_rows)
     args.state_dir.mkdir(parents=True, exist_ok=True)
     with open(args.state_dir / "run.lock", "a") as lock:
         try:
@@ -777,7 +837,7 @@ def main(argv: list[str] | None = None) -> int:
         except BlockingIOError:
             print("ask-sweep: another run is in progress", file=sys.stderr)
             return 3
-        return sweep(cfg, args.state_dir, False, args.report)
+        return sweep(cfg, args.state_dir, False)
 
 
 if __name__ == "__main__":
