@@ -104,6 +104,14 @@ class UnitTests(unittest.TestCase):
         self.assertFalse(sw.writes_lane_asks("path:/v/team/review.md", "/v/team"))
         self.assertTrue(sw.writes_lane_asks("bash:cd /v/team && sed -i s/x/y/ _asks.md", "/v/team"))
         self.assertFalse(sw.writes_lane_asks("bash:cd /v/team-b && sed -i s/x/y/ _asks.md", "/v/team"))
+        # Reads one lane's file, writes the other's: only the written lane counts.
+        both = "bash:cat /v/team/_asks.md > /tmp/x; cd /v/other && sed -i 's/a/b/' _asks.md"
+        self.assertFalse(sw.writes_lane_asks(both, "/v/team"))
+        self.assertTrue(sw.writes_lane_asks(both, "/v/other"))
+        script = "bash:cd /v/team && python3 - <<EOF\nsrc=open('/v/other/_asks.md').read()\np='_asks.md'\nopen(p,'w').write(src)\nEOF"
+        self.assertTrue(sw.writes_lane_asks(script, "/v/team"))
+        self.assertFalse(sw.writes_lane_asks(script, "/v/other"))
+        self.assertFalse(sw.writes_lane_asks("bash:sed -i s/x/y/ _asks.md", "/v/team"))   # no cd: can't place it
 
     def test_pr_refs(self):
         cfg = config_obj(repos={"partnerrepo": "partner/partnerrepo"})

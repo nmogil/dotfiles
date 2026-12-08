@@ -454,8 +454,8 @@ def writes_lane_asks(dest: str, folder: str | None) -> bool:
 
     edit/write ("path:…"): the path, normalized, is that file, or a relative
     path whose last components (at least the lane folder and the file) match
-    it. bash ("bash:…"): the command names the full path, or cds into the
-    exact lane folder and writes `_asks.md`."""
+    it. bash ("bash:…"): one of the files the command actually writes
+    (bash_write_destinations) is that file."""
     if not folder:
         return False
     target = os.path.normpath(folder + "/_asks.md")
@@ -466,9 +466,47 @@ def writes_lane_asks(dest: str, folder: str | None) -> bool:
         parts = [x for x in os.path.normpath(path).split(os.sep) if x not in ("..", ".")]
         return len(parts) >= 2 and target.split(os.sep)[-len(parts):] == parts
     cmd = dest[5:] if dest.startswith("bash:") else dest
-    full = re.escape(target)
-    cd = r"\bcd\s+" + re.escape(folder) + r"(?=[\s;&|]|$)"
-    return bool(re.search(full + r"(?![\w.-])", cmd) or (re.search(cd, cmd) and re.search(r"(?<![\w/.-])_asks\.md", cmd)))
+    return target in bash_write_destinations(cmd)
+
+
+BASH_DEST_RES = (
+    re.compile(r"sed\s+-i[^;&|\n]*?(?<![\w/.-])((?:/|\.{1,2}/)?[\w./-]*_asks\.md)"),            # sed -i … FILE
+    re.compile(r">>?\s*(['\"]?)((?:/|\.{1,2}/)?[\w./-]*_asks\.md)\1"),                         # > FILE, >> FILE
+    re.compile(r"open\(\s*['\"]((?:/|\.{1,2}/)?[\w./-]*_asks\.md)['\"]\s*,\s*['\"][wa]"),    # open('FILE', 'w')
+)
+P_ASSIGN_RE = re.compile(r"\bp\s*=\s*['\"]((?:/|\.{1,2}/)?[\w./-]*_asks\.md)['\"]")
+P_OPEN_RE = re.compile(r"open\(\s*p\s*,\s*['\"][wa]")
+CD_RE = re.compile(r"\bcd\s+(['\"]?)(/[^\s'\";&|]+)\1")
+
+
+def bash_write_destinations(cmd: str) -> set[str]:
+    """The files a bash command writes as _asks.md, as absolute paths.
+
+    Only real write targets count: sed -i's files, redirect targets,
+    open(…, 'w'/'a') and `p = '…_asks.md'` used as open(p, 'w'/'a'). A
+    relative one is resolved against the last absolute `cd` before it; if
+    there is none, it can't be placed and is left out. A file that is only
+    read or mentioned is never a destination."""
+    found: list[tuple[int, str]] = []
+    for rx in BASH_DEST_RES:
+        for m in rx.finditer(cmd):
+            found.append((m.start(), m.group(m.lastindex)))
+    if P_OPEN_RE.search(cmd):
+        for m in P_ASSIGN_RE.finditer(cmd):
+            # Only the last assignment before the open counts.
+            opens = [o.start() for o in P_OPEN_RE.finditer(cmd) if o.start() > m.start()]
+            later = [a.start() for a in P_ASSIGN_RE.finditer(cmd) if m.start() < a.start() < (opens[0] if opens else -1)]
+            if opens and not later:
+                found.append((m.start(), m.group(1)))
+    out = set()
+    for pos, f in found:
+        if os.path.isabs(f):
+            out.add(os.path.normpath(f))
+            continue
+        cds = list(CD_RE.finditer(cmd[:pos]))
+        if cds:
+            out.add(os.path.normpath(os.path.join(cds[-1].group(2), f)))
+    return out
 
 
 def line_time(line: str) -> dt.datetime | None:
