@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+"""ask-sweep: parsing units, plus full runs against a fake slack CLI, todoist,
+gh, rex and pm-inbox, with fixture Pi session logs. No network or model."""
+import datetime as dt
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "scripts/ask-sweep.py"
+loader = importlib.machinery.SourceFileLoader("ask_sweep", str(SCRIPT))
+spec = importlib.util.spec_from_loader("ask_sweep", loader)
+sw = importlib.util.module_from_spec(spec)
+sys.modules["ask_sweep"] = sw
+loader.exec_module(sw)
+
+NOW = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+NOAH = "U0NOAH0001"
+
+
+def iso(d):
+    return d.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+# Two shapes of draft-creation results seen in real logs.
+def log_info_after(at, draft, chan, name):
+    inner = json.dumps({"channel_link": f"https://x.slack.com/archives/{chan}", "draft_id": draft,
+                        "channel_info": {"channel_id": chan, "name": name, "is_dm": True}})
+    return json.dumps({"type": "message", "timestamp": iso(at),
+                       "message": {"role": "toolResult", "content": [{"type": "text", "text": json.dumps({"x": inner})}]}})
+
+
+def log_link_before(at, draft, chan, thread=None):
+    inner = json.dumps({"channel_link": f"https://x.slack.com/archives/{chan}", "widget_id": "w", "draft_id": draft})
+    args = json.dumps({"channel_id": chan, "thread_ts": thread, "message": "hi"}) if thread else ""
+    return json.dumps({"type": "message", "timestamp": iso(at),
+                       "message": {"role": "toolResult", "content": [{"type": "text", "text": inner}],
+                                   "details": {"calls": [{"name": "slack_send_message_draft", "args": args}]}}})
+
+
+def log_row(at, row):
+    return json.dumps({"type": "message", "timestamp": iso(at), "message": {"role": "toolResult",
+                       "content": [{"type": "text", "text": row}]}})
+
+
+class UnitTests(unittest.TestCase):
+    def test_draft_destination_shapes(self):
+        a = sw.draft_destination(log_info_after(NOW, "Dr0AAAAAAAAA", "D0DAN00001", "Dan Example"), "Dr0AAAAAAAAA")
+        self.assertEqual((a["channel"], a["name"]), ("D0DAN00001", "Dan Example"))
+        b = sw.draft_destination(log_link_before(NOW, "Dr0BBBBBBBBB", "D0KIMX0001"), "Dr0BBBBBBBBB")
+        self.assertEqual((b["channel"], b["name"]), ("D0KIMX0001", None))
+        # Two drafts made by one call: each keeps its own conversation.
+        two = json.dumps({"dan": json.dumps({"draft_id": "Dr0AAAAAAAAA", "channel_info": {"channel_id": "D0DAN00001", "name": "Dan"}}),
+                          "brian": json.dumps({"draft_id": "Dr0CCCCCCCCC", "channel_info": {"channel_id": "D0BRI00001", "name": "Brian"}})})
+        self.assertEqual(sw.draft_destination(two, "Dr0CCCCCCCCC")["name"], "Brian")
+        self.assertEqual(sw.draft_destination(two, "Dr0AAAAAAAAA")["name"], "Dan")
+        # A line that merely mentions the id (a grep, a note) isn't a creation result.
+        self.assertIsNone(sw.draft_destination('rg -F "Dr0AAAAAAAAA" ~/.pi', "Dr0AAAAAAAAA"))
+
+    def test_pr_refs(self):
+        cfg = config_obj(repos={"partnerrepo": "partner/partnerrepo"})
+        refs = sw.pr_refs(cfg, "Partner merges partnerrepo #58/#59 and Widgets #5361; ignore Foo #1", {"widgets"})
+        self.assertEqual(refs, [("partner/partnerrepo", 58), ("partner/partnerrepo", 59), ("Org/widgets", 5361)])
+
+    def test_dm_name_regex(self):
+        for text, want in [("send Robin draft `Dr0X`", "robin"), ("Slack draft in your DM with Kim", "kim"),
+                           ("in the Val DM", "val"), ("no name here", None)]:
+            m = sw.DM_NAME_RE.search(text)
+            self.assertEqual(next(g for g in m.groups() if g).lower() if m else None, want, text)
+
+    def test_decide(self):
+        info = sw.Evidence("info", "x", "y")
+        stale = sw.Evidence(sw.STALE, "github", "merged")
+        self.assertEqual(sw.decide(2, 2, 0, 0, []), sw.DONE)
+        self.assertEqual(sw.decide(1, 2, 0, 0, []), sw.STALE)
+        self.assertEqual(sw.decide(0, 0, 1, 1, []), sw.DONE)
+        self.assertEqual(sw.decide(0, 1, 0, 0, [stale]), sw.STALE)
+        self.assertIsNone(sw.decide(0, 1, 0, 1, [info]))
+
+
+def config_obj(repos=None):
+    return sw.Config(lanes=(), board_config=None, sessions_dir=Path("/nonexistent"), sessions_days=30, slack_cli="s",
+                     noah_slack_user=NOAH, gh_bin="gh", github_org="Org", github_repos=repos or {},
+                     noah_github_login="noah", todoist_bin="t", tab_idle_hours=48,
+                     timezone=sw.ZoneInfo("America/New_York"), timeout_s=5)
+
+
+FAKE_SLACK = r'''#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+open(os.environ["FAKE_LOG"], "a").write(json.dumps({"bin": "slack", "args": args}) + "\n")
+assert args[0] == "api"
+method = args[1]
+assert method in ("conversations.history", "conversations.replies", "users.info", "users.list"), method
+kv = dict(a.split("=", 1) for a in args[2:])
+sc = json.load(open(os.environ["FAKE_SCENARIO"]))
+if method == "users.info":
+    print(json.dumps({"ok": True, "user": {"real_name": sc["names"].get(kv["user"], kv["user"])}})); sys.exit()
+msgs = sc["slack"].get(kv["channel"], [])
+if method == "conversations.replies":
+    msgs = [m for m in msgs if m.get("thread") == kv["ts"]]
+msgs = [m for m in msgs if float(m["ts"]) > float(kv.get("oldest", 0))]
+print(json.dumps({"ok": True, "messages": msgs}))
+'''
+
+FAKE_TODOIST = r'''#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+open(os.environ["FAKE_LOG"], "a").write(json.dumps({"bin": "todoist", "args": args}) + "\n")
+assert args[0] == "get", args
+sc = json.load(open(os.environ["FAKE_SCENARIO"]))
+print(json.dumps(sc["todoist"][args[1]]))
+'''
+
+FAKE_GH = r'''#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+open(os.environ["FAKE_LOG"], "a").write(json.dumps({"bin": "gh", "args": args}) + "\n")
+sc = json.load(open(os.environ["FAKE_SCENARIO"]))
+if args[:2] == ["repo", "list"]:
+    print(json.dumps([{"name": n} for n in sc["repos"]])); sys.exit()
+assert args[:2] == ["pr", "view"], args
+repo = args[args.index("--repo") + 1]
+print(json.dumps(sc["prs"][f"{repo}#{args[2]}"]))
+'''
+
+FAKE_REX = r'''#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+open(os.environ["FAKE_LOG"], "a").write(json.dumps({"bin": "rex", "args": args}) + "\n")
+assert "--autostart=false" in args
+sc = json.load(open(os.environ["FAKE_SCENARIO"]))
+i = args.index("api"); method = args[i + 2]
+params = json.loads(args[i + 3]) if len(args) > i + 3 else {}
+tabs = sc["tabs"]
+if method == "server.version": print("{}")
+elif method == "session.list":
+    print(json.dumps({"sessions": [{"session_id": s, "label": s} for s in sorted({t[0] for t in tabs})]}))
+elif method == "session.view":
+    ws = [{"window_id": f"w{n}", "label": t[1], "layers": [{"blocks": [{"block_id": f"b{n}", "host_id": "h"}]}]}
+          for n, t in enumerate(tabs) if t[0] == params["session_id"]]
+    print(json.dumps({"windows": ws}))
+elif method == "block.method":
+    assert params["method"] in ("program_status", "process"), params   # never screens
+    n = int(params["block_id"][1:])
+    print(json.dumps({"records": [{"state": "done", "app": "pi", "updated_at": tabs[n][2]}]}))
+'''
+
+FAKE_PM_INBOX = r'''#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FAKE_INBOX"
+'''
+
+
+class RunTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        d = self.d = Path(self.tmp.name).resolve()
+        b = d / "bin"
+        b.mkdir()
+        for name, src in (("slack", FAKE_SLACK), ("todoist", FAKE_TODOIST), ("gh", FAKE_GH), ("rex", FAKE_REX),
+                          ("pm-inbox", FAKE_PM_INBOX)):
+            (b / name).write_text(src)
+            (b / name).chmod(0o755)
+        filed = NOW - dt.timedelta(hours=6)
+        drafted = NOW - dt.timedelta(hours=7)
+        sent = NOW - dt.timedelta(hours=2)
+        self.asks = d / "vault" / "lane-a" / "_asks.md"
+        self.asks.parent.mkdir(parents=True)
+        self.asks_text = (
+            "## Open\n\n| id | ask | from | default if no answer | deadline | status |\n|---|---|---|---|---|---|\n"
+            "| P-1 | Send your drafts: Dan `Dr0AAAAAAAAA` and Brian `Dr0CCCCCCCCC` | lane-a › PM | wait | none | open |\n"
+            "| P-2 | Keep the comment on Widgets #10 or delete it? | lane-a › PM | keep | none | open |\n"
+            "| P-3 | Rotate the key | lane-a › PM | stays | none | open (Todoist 6aaaaaaaaaaaaaaa) |\n"
+            "| P-4 | Send the Kim draft `Dr0BBBBBBBBB` (thread 1700000000.000100) | lane-a › Gone tab | x | none | open |\n"
+            "| P-5 | Nothing to check here | lane-a › PM | x | none | open |\n"
+            "| P-6 | Already answered | lane-a › PM | x | none | answered Dec 7: yes |\n")
+        self.asks.write_text(self.asks_text)
+        logs = d / "sessions" / "s1"
+        logs.mkdir(parents=True)
+        (logs / "a.jsonl").write_text("\n".join([
+            log_row(filed, "| P-1 | Send your drafts | lane-a › PM |"),
+            log_row(filed, "| P-2 | Keep the comment |"), log_row(filed, "| P-3 | Rotate |"),
+            log_row(filed, "| P-4 | Send the Kim draft |"), log_row(filed, "| P-5 | Nothing |"),
+            log_info_after(drafted, "Dr0AAAAAAAAA", "D0DAN00001", "Dan Example"),
+            log_info_after(drafted, "Dr0CCCCCCCCC", "D0BRI00001", "Brian Example"),
+            log_link_before(drafted, "Dr0BBBBBBBBB", "D0KIMX0001", thread="1700000000.000100"),
+        ]) + "\n")
+        self.scenario = {
+            "names": {"U0KIMX0001": "Kim Example"},
+            "slack": {
+                "D0DAN00001": [{"user": NOAH, "ts": f"{sent.timestamp():.6f}", "text": "Dan, please re-review"}],
+                "D0BRI00001": [{"user": NOAH, "ts": f"{sent.timestamp():.6f}", "text": "Brian, the transfer line"}],
+                "D0KIMX0001": [{"user": "U0KIMX0001", "ts": f"{sent.timestamp():.6f}", "text": "hi", "thread": "1700000000.000100"}],
+            },
+            "todoist": {"6aaaaaaaaaaaaaaa": {"checked": True, "completed_at": iso(sent)}},
+            "repos": ["widgets"],
+            "prs": {"Org/widgets#10": {"state": "OPEN", "mergedAt": None, "closedAt": None, "reviews": [
+                {"author": {"login": "noah"}, "state": "COMMENTED", "submittedAt": iso(sent)},
+                {"author": {"login": "dan"}, "state": "COMMENTED", "submittedAt": iso(sent)}]}},
+            "tabs": [["lane-a", "PM", iso(NOW)]],
+        }
+        (d / "scenario.json").write_text(json.dumps(self.scenario))
+        (d / "board.json").write_text(json.dumps({
+            "rex_bin": str(b / "rex"), "timeout_s": 5,
+            "boards": {"main": {"path": str(d / "board.md")}},
+            "hosts": [{"name": "hermes", "server": "local", "board": "main"}]}))
+        self.config = d / "config.json"
+        self.config.write_text(json.dumps({
+            "lanes": [{"name": "lane-a", "asks": str(self.asks), "pm_inbox": str(b / "pm-inbox")},
+                      {"name": "lane-b", "asks": str(d / "vault" / "lane-b" / "_asks.md"), "pm_inbox": None}],
+            "board_config": str(d / "board.json"), "sessions_dir": str(d / "sessions"),
+            "slack": {"cli": str(b / "slack"), "noah_user": NOAH},
+            "github": {"bin": str(b / "gh"), "org": "Org", "noah_login": "noah"},
+            "todoist_bin": str(b / "todoist"), "timeout_s": 5}))
+        self.log = d / "calls.jsonl"
+        self.inbox = d / "inbox.txt"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_sweep(self, *extra):
+        env = dict(os.environ, FAKE_SCENARIO=str(self.d / "scenario.json"), FAKE_LOG=str(self.log),
+                   FAKE_INBOX=str(self.inbox))
+        return subprocess.run([sys.executable, str(SCRIPT), "--config", str(self.config),
+                               "--state-dir", str(self.d / "state"), *extra],
+                              capture_output=True, text=True, env=env, timeout=120)
+
+    def calls(self, binary):
+        return [json.loads(l)["args"] for l in self.log.read_text().splitlines() if json.loads(l)["bin"] == binary]
+
+    def test_dry_run_report(self):
+        r = self.run_sweep("--dry-run")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = r.stdout
+        self.assertIn("## lane-a: 5 checked, 2 look done, 2 may be stale", out)
+        self.assertRegex(out, r"\| P-1 \| open \| done \|.*Noah posted in Dan Example.*Noah posted in Brian Example")
+        self.assertRegex(out, r"\| P-2 \| open \| stale \|.*widgets #10: dan reviewed \(commented\)")
+        self.assertNotIn("noah reviewed", out)                          # Noah's own review doesn't count
+        self.assertRegex(out, r"\| P-3 \| .* \| done \|.*task 6aaaaaaaaaaaaaaa completed")
+        self.assertRegex(out, r"\| P-4 \| open \| stale \|.*nothing from Noah in Kim Example.*no tab named hermes:lane-a › Gone tab")
+        self.assertRegex(out, r"\| P-5 \| open \| — \|")
+        self.assertNotIn("P-6", out)                                    # answered rows aren't checked
+        self.assertIn("lane-b: 0 checked", out)
+        self.assertIn("- lane-a → pm-inbox: P-1 looks done", out)
+        self.assertFalse(self.inbox.exists(), "dry-run posted to pm-inbox")
+        self.assertFalse((self.d / "state").exists(), "dry-run kept state")
+
+    def test_real_run_posts_once_and_never_edits_asks(self):
+        self.assertEqual(self.run_sweep().returncode, 0)
+        posts = self.inbox.read_text().splitlines()
+        self.assertEqual(len(posts), 4)                                 # P-1, P-2, P-3, P-4
+        self.assertTrue(all(p.startswith("ask-sweep P-") for p in posts))
+        self.assertEqual(self.asks.read_text(), self.asks_text)
+        # Same evidence next run: nothing new is posted.
+        self.assertEqual(self.run_sweep().returncode, 0)
+        self.assertEqual(len(self.inbox.read_text().splitlines()), 4)
+        # Read-only calls only.
+        self.assertTrue(all(a[1] in ("conversations.history", "conversations.replies", "users.info", "users.list")
+                            for a in self.calls("slack")))
+        self.assertEqual({a[0] for a in self.calls("todoist")}, {"get"})
+        self.assertTrue(all(a[:2] in (["pr", "view"], ["repo", "list"]) for a in self.calls("gh")))
+        self.assertIn("sweep lane-a=5 lane-b=0 done=2 stale=2 posted=4", (self.d / "state" / "sweep.log").read_text())
+
+    def test_all_rows_replay_needs_dry_run(self):
+        self.assertEqual(self.run_sweep("--all-rows").returncode, 2)
+        r = self.run_sweep("--dry-run", "--all-rows")
+        self.assertIn("P-6", r.stdout)
+
+    def test_rex_offline_means_no_tab_signals(self):
+        cfg = json.loads((self.d / "board.json").read_text())
+        cfg["rex_bin"] = "/nonexistent/rex"
+        (self.d / "board.json").write_text(json.dumps(cfg))
+        r = self.run_sweep("--dry-run")
+        self.assertNotIn("no tab named", r.stdout)
+        self.assertIn("rex hermes offline", r.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

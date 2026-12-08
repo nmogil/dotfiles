@@ -43,7 +43,7 @@ names stay out of this repo.
 | `hosts[].server` | `local` (this machine), a `rex hosts` label, or a Rex server address; unique |
 | `hosts[].capture` | `true`: read the live screen for model, context % and the last message (ignored on a status-only board) |
 | `hosts[].host_id` | required for capture hosts and status-only hosts: the Rex host id of that machine (`rex-status-board --host-ids` prints them). A capture host's screens are read only from blocks running on its id; a capture pin may not equal a status-only host's id |
-| `stall_hours`, `handoff_context_pct` | defaults 2 and 70 |
+| `stall_hours`, `handoff_context_pct`, `stale_hours` | defaults 2, 70 and 48 |
 | `timeout_s`, `host_budget_s` | per call (15) and per host per run (120); hosts are read in parallel |
 
 The config is checked strictly: duplicate host names or servers, two boards
@@ -100,11 +100,12 @@ start a local Rex server when none is running.
 | State | When |
 |---|---|
 | Blocked | Rex reports `error`; an open `<task>.BLOCKED` matches the tab; or its last message starts with `BLOCKED` |
-| Waiting on Noah | Rex reports `blocked` (question, permission, sign-in); an open ask's `from` is this tab; an open `<task>.WAITING` matches it; or, while the agent isn't working, its whole last message asks something: a sentence ending in `?`, or a request such as "tell me", "let me know", "reply", "you need to", "please", "want me to", "should I", "open question for Noah", "decisions for you", "I'll wait for your…". The note shows the last such sentence |
+| Waiting on Noah | only: an open row in a lane `_asks.md` whose `from` is this tab, or a real Rex prompt (Rex reports the tab `blocked` on a question, permission or sign-in). The tab's text isn't read for questions or requests, and `<task>.WAITING` markers only show as a note |
 | Working | Rex reports `working`, or subagents do |
 | Scheduled | not waiting, blocked or actively working, and an armed systemd timer on this machine has the tab's task id as a word in its unit name (`lane-12h-nightly-check.timer` for `12h …`), or an open `<task>.SCHEDULED` marker matches the tab. The note says which timer fires when |
 | Stalled | working, or holding an open task, with no change for `stall_hours`, and nothing scheduled |
 | Idle | anything else |
+| Stale | idle with no activity for `stale_hours` (48). Listed in its own section below the main table, as candidates to close; the board never closes tabs. A tab with no activity ever seen counts from when the board first saw it |
 | not read | Rex's status for the tab couldn't be read this run |
 
 **Handoff due** is added to the state when context is above

@@ -153,6 +153,7 @@ private-endpoint patterns you want `./dot pi doctor` to reject in
 | `scripts/rex-status-smoke.py` | Live check that Rex shows Pi as blocked while `ask_user_question` waits (`./dot rex status-smoke`, `docs/pi-rex-status.md`) |
 | `config/rexboard/release.pins`, `scripts/setup-rexboard.sh` | rexboard, an attention board for agent panes across Rex hosts (Mac: Brewfile; Linux: pinned, checksum-verified; `./dot rexboard`, `docs/rexboard.md`) |
 | `scripts/rex-status-board.py`, `scripts/setup-rex-status-board.sh` | Markdown status board of every Rex tab, rewritten every 15 minutes by a systemd user timer; no model calls (`./dot board`, `docs/rex-status-board.md`) |
+| `scripts/ask-sweep.py`, `scripts/setup-ask-sweep.sh` | Checks open `_asks.md` rows against Slack, Todoist, GitHub and Rex (read-only) and tells the lane PM; no model calls (`./dot ask-sweep`, `docs/ask-sweep.md`) |
 | `config/leaf/release.pins`, `scripts/setup-leaf.sh` | Leaf, a terminal document/diff reader with a Rex palette plugin (Mac + Linux: pinned, checksum-verified; `./dot leaf`, `docs/leaf.md`) |
 | `templates/leaf/leaf-review-tools.ts`, `scripts/setup-leaf-pi.sh` | Leaf's Pi review tools (interactive Pi in Rex/tmux/Herdr only) and skills (`./dot leaf pi`, `docs/leaf.md`) |
 | `config/hunk/config.toml` | Hunk diff-review TUI defaults (copied to `~/.config/hunk/`) |
@@ -439,6 +440,15 @@ note, model and context %, last activity) plus the open asks from each lane's
 not be read get a separate status-only board. Linux: `./dot board --apply`
 after writing `~/.config/rex-status-board/config.json`. See
 [`docs/rex-status-board.md`](docs/rex-status-board.md).
+
+## Ask sweep
+
+`scripts/ask-sweep.py` checks each open row of the lanes' `_asks.md` against
+its done-signals (a Slack draft followed by a message from Noah, a completed
+Todoist task, a PR reviewed or merged, a closed or idle tab) and tells the
+lane PM through pm-inbox. Read-only everywhere; it never edits `_asks.md`. No
+model calls. Linux: `./dot ask-sweep --apply`. See
+[`docs/ask-sweep.md`](docs/ask-sweep.md).
 
 ## Leaf
 
