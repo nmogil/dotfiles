@@ -54,12 +54,12 @@ def log_link_before(at, draft, chan, thread=None):
 _ids = iter(range(1, 10_000))
 
 
-def call_with_result(at, name, arguments, ok=True):
-    """An assistant tool call and its result, as two log lines."""
+def call_with_result(at, name, arguments, ok=True, done=None):
+    """An assistant tool call and its result (finished at `done`, default `at`), as two log lines."""
     cid = f"toolu_{next(_ids)}"
     call = json.dumps({"type": "message", "timestamp": iso(at), "message": {"role": "assistant", "content": [
         {"type": "toolCall", "id": cid, "name": name, "arguments": arguments}]}})
-    result = json.dumps({"type": "message", "timestamp": iso(at), "message": {
+    result = json.dumps({"type": "message", "timestamp": iso(done or at), "message": {
         "role": "toolResult", "toolCallId": cid, "toolName": name, "isError": not ok, "content": [{"type": "text", "text": "ok"}]}})
     return call + "\n" + result
 
@@ -99,7 +99,9 @@ class UnitTests(unittest.TestCase):
 
     def test_writes_lane_asks_is_exact(self):
         self.assertTrue(sw.writes_lane_asks("path:/v/team/_asks.md", "/v/team"))
-        self.assertTrue(sw.writes_lane_asks("path:../../v/team/_asks.md", "/v/team"))
+        self.assertTrue(sw.writes_lane_asks("path:../../v/team/_asks.md", "/v/team", cwd="/x/y"))
+        self.assertFalse(sw.writes_lane_asks("path:../../v/team/_asks.md", "/v/team"))          # no cwd: unknown
+        self.assertFalse(sw.writes_lane_asks("path:team/_asks.md", "/srv/live/team", cwd="/elsewhere"))
         self.assertFalse(sw.writes_lane_asks("path:/v/example-team/_asks.md", "/v/team"))
         self.assertFalse(sw.writes_lane_asks("path:/v/team/review.md", "/v/team"))
         # Bash isn't parsed for write targets at all.
@@ -433,6 +435,24 @@ class RunTests(unittest.TestCase):
         out = self.run_sweep("--dry-run").stdout
         filed = sw.fmt_et(NOW - dt.timedelta(hours=9), sw.ZoneInfo("America/New_York"))
         self.assertRegex(out, r"\| P-5 \| open \| — \| " + re.escape(filed) + r" \|")
+
+    def test_filing_uses_completion_time_and_the_earliest_source(self):
+        folder = str(self.asks.parent)
+        row = "| P-5 | Nothing to check here | lane-a › PM | x | none | open |"
+        asked, finished = NOW - dt.timedelta(hours=12), NOW - dt.timedelta(hours=11)
+        with open(self.d / "sessions" / "s1" / "a.jsonl", "a") as f:
+            f.write(call_with_result(asked, "edit", {"path": f"{folder}/_asks.md", "oldText": "## Open\n",
+                                                     "newText": "## Open\n" + row}, done=finished) + "\n")
+        tz = sw.ZoneInfo("America/New_York")
+        out = self.run_sweep("--dry-run").stdout
+        self.assertRegex(out, r"\| P-5 \| open \| — \| " + re.escape(sw.fmt_et(finished, tz)) + r" \|")
+        # An earlier first sighting by the sweep itself wins over a later log entry.
+        state = self.d / "state"
+        state.mkdir()
+        seen = NOW - dt.timedelta(hours=30)
+        (state / "state.json").write_text(json.dumps({"first_seen": {"lane-a/P-5": seen.isoformat()}}))
+        out = self.run_sweep("--dry-run").stdout
+        self.assertRegex(out, r"\| P-5 \| open \| — \| " + re.escape(sw.fmt_et(seen, tz)) + r" \|")
 
     def test_a_search_is_not_a_filing(self):
         folder = str(self.asks.parent)

@@ -248,9 +248,10 @@ class SessionLogs:
         filed: dict[str, dt.datetime] = {}
         drafts: dict[str, dict[str, Any]] = {}
         for f in filter(None, hits):
-            pending: list[tuple[str, str, dt.datetime]] = []   # (tool call id, lane/id, time): a write, if it succeeded
-            ok_ids: set[str] = set()
+            pending: list[tuple[str, str]] = []                # (tool call id, lane/id): a write, if it succeeded
+            ok_ids: dict[str, dt.datetime] = {}                # successful call id -> when its result came back
             reads: dict[str, str] = {}                         # read call id -> "read:<path>"
+            cwd = session_cwd(f)                               # relative paths resolve against it
             observed: list[tuple[str, dt.datetime]] = []       # (lane/id, time) a read showed the row
             with contextlib.suppress(OSError):
                 with open(f, errors="replace") as fh:
@@ -262,20 +263,20 @@ class SessionLogs:
                                     continue
                                 for k, i in need_asks.items():
                                     lane = k.split("/", 1)[0]
-                                    if has_full_row(inserted, i) and writes_lane_asks(dest, (lane_dirs or {}).get(lane)):
-                                        at = line_time(line)
-                                        if at:
-                                            pending.append((call_id, k, at))
+                                    if has_full_row(inserted, i) and writes_lane_asks(dest, (lane_dirs or {}).get(lane), cwd):
+                                        pending.append((call_id, k))
                         ok_id = successful_result_id(line)
                         if ok_id:
-                            ok_ids.add(ok_id)
+                            done_at = line_time(line)   # when the call finished, not when it was asked for
+                            if done_at:
+                                ok_ids[ok_id] = done_at
                             if ok_id in reads and "| " in line:
                                 # A read of the lane's file that shows the row: it was filed by then.
                                 text = result_text(line)
                                 for k, i in need_asks.items():
                                     lane = k.split("/", 1)[0]
                                     if has_full_row(json.dumps(text), i) and \
-                                            writes_lane_asks("path:" + reads[ok_id][5:], (lane_dirs or {}).get(lane)):
+                                            writes_lane_asks("path:" + reads[ok_id][5:], (lane_dirs or {}).get(lane), cwd):
                                         at = line_time(line)
                                         if at:
                                             observed.append((k, at))
@@ -286,8 +287,9 @@ class SessionLogs:
                                     at = line_time(line)
                                     if found and at and (d not in drafts or at < parse_iso(drafts[d]["created_at"])):
                                         drafts[d] = {**found, "created_at": at.isoformat()}
-            for call_id, k, at in pending:
-                if call_id in ok_ids and (k not in filed or at < filed[k]):
+            for call_id, k in pending:
+                at = ok_ids.get(call_id)
+                if at and (k not in filed or at < filed[k]):
                     filed[k] = at
             for k, at in observed:
                 if k not in filed or at < filed[k]:
@@ -469,21 +471,29 @@ def has_full_row(args: str, ask_id: str) -> bool:
     return rest.count("|") >= 5
 
 
-def writes_lane_asks(dest: str, folder: str | None) -> bool:
-    """The write's destination is exactly this lane's _asks.md.
+def writes_lane_asks(dest: str, folder: str | None, cwd: str | None = None) -> bool:
+    """The call's file is exactly this lane's _asks.md.
 
-    The path, normalized, is that file, or a relative path whose last
-    components (at least the lane folder and the file) match it."""
-    if not folder:
+    An absolute path must be that file; a relative one is resolved against
+    the session's recorded working directory, and doesn't count without one."""
+    if not folder or not dest.startswith("path:"):
         return False
-    target = os.path.normpath(folder + "/_asks.md")
-    if dest.startswith("path:"):
-        path = dest[5:]
-        if os.path.isabs(path):
-            return os.path.normpath(path) == target
-        parts = [x for x in os.path.normpath(path).split(os.sep) if x not in ("..", ".")]
-        return len(parts) >= 2 and target.split(os.sep)[-len(parts):] == parts
-    return False
+    path = dest[5:]
+    if not os.path.isabs(path):
+        if not cwd:
+            return False
+        path = os.path.join(cwd, path)
+    return os.path.normpath(path) == os.path.normpath(folder + "/_asks.md")
+
+
+def session_cwd(path: str) -> str | None:
+    """The working directory a Pi session file records on its first line."""
+    with contextlib.suppress(OSError, json.JSONDecodeError, UnicodeDecodeError):
+        with open(path, errors="replace") as fh:
+            head = json.loads(fh.readline())
+        cwd = head.get("cwd") if head.get("type") == "session" else None
+        return cwd if isinstance(cwd, str) and os.path.isabs(cwd) else None
+    return None
 
 
 def line_time(line: str) -> dt.datetime | None:
@@ -828,7 +838,7 @@ def sweep(cfg: Config, state_dir: Path, dry_run: bool, all_rows: bool = False) -
             first_seen.setdefault(key, now.isoformat())
             # The sweep's own first sighting of the row is never earlier than its filing,
             # so it stands in when the logs don't show a structured write or read.
-            filed = logs.filed_at(key) or parse_iso(first_seen[key])
+            filed = min(x for x in (logs.filed_at(key), parse_iso(first_seen[key])) if x is not None)
             ev_s, sent, n_drafts = slack_signals(cfg, a, logs, filed, claimed)
             ev_t, t_done, n_todos = todoist_signals(cfg, a)
             ev = ev_s + ev_t + github_signals(cfg, a, filed, known_repos) + \
