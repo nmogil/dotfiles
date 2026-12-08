@@ -102,20 +102,8 @@ class UnitTests(unittest.TestCase):
         self.assertTrue(sw.writes_lane_asks("path:../../v/team/_asks.md", "/v/team"))
         self.assertFalse(sw.writes_lane_asks("path:/v/example-team/_asks.md", "/v/team"))
         self.assertFalse(sw.writes_lane_asks("path:/v/team/review.md", "/v/team"))
-        self.assertTrue(sw.writes_lane_asks("bash:cd /v/team && sed -i s/x/y/ _asks.md", "/v/team"))
-        self.assertFalse(sw.writes_lane_asks("bash:cd /v/team-b && sed -i s/x/y/ _asks.md", "/v/team"))
-        # Reads one lane's file, writes the other's: only the written lane counts.
-        both = "bash:cat /v/team/_asks.md > /tmp/x; cd /v/other && sed -i 's/a/b/' _asks.md"
-        self.assertFalse(sw.writes_lane_asks(both, "/v/team"))
-        self.assertTrue(sw.writes_lane_asks(both, "/v/other"))
-        script = "bash:cd /v/team && python3 - <<EOF\nsrc=open('/v/other/_asks.md').read()\np='_asks.md'\nopen(p,'w').write(src)\nEOF"
-        self.assertTrue(sw.writes_lane_asks(script, "/v/team"))
-        self.assertFalse(sw.writes_lane_asks(script, "/v/other"))
-        self.assertFalse(sw.writes_lane_asks("bash:sed -i s/x/y/ _asks.md", "/v/team"))   # no cd: can't place it
-        self.assertFalse(sw.writes_lane_asks("bash:cd /v/team && cat _asks.md > _asks.md.bak", "/v/team"))
-        self.assertFalse(sw.writes_lane_asks("bash:cd /v/team && sed -i s/x/y/ _asks.md-old", "/v/team"))
-        reassigned = "bash:cd /v/team && python3 - <<EOF\np='_asks.md'\ns=open(p).read()\np='notes.md'\nopen(p,'w').write(s)\nEOF"
-        self.assertFalse(sw.writes_lane_asks(reassigned, "/v/team"))
+        # Bash isn't parsed for write targets at all.
+        self.assertFalse(sw.writes_lane_asks("bash:cd /v/team && sed -i s/x/y/ _asks.md", "/v/team"))
 
     def test_pr_refs(self):
         cfg = config_obj(repos={"partnerrepo": "partner/partnerrepo"})
@@ -351,9 +339,13 @@ class RunTests(unittest.TestCase):
                                                              "submittedAt": iso(NOW)}]
         (self.d / "scenario.json").write_text(json.dumps(self.scenario))
         self.assertRegex(self.run_sweep("--dry-run").stdout, r"\| P-2 \| open \| — \|")
-        # No filing time in the logs: PRs aren't judged.
+        # No filing time in the logs: the sweep's own first sighting (now) stands in,
+        # so a review from before it never counts.
+        self.scenario["prs"]["Org/widgets#10"]["reviews"] = [{"author": {"login": "dan"}, "state": "COMMENTED",
+                                                             "submittedAt": iso(NOW - dt.timedelta(minutes=5))}]
+        (self.d / "scenario.json").write_text(json.dumps(self.scenario))
         (self.d / "sessions" / "s1" / "a.jsonl").write_text("")
-        self.assertIn("PRs not checked", self.run_sweep("--dry-run").stdout)
+        self.assertRegex(self.run_sweep("--dry-run").stdout, r"\| P-2 \| open \| — \|")
 
     def test_partly_read_rex_gives_no_tab_signals(self):
         self.scenario["tabs"].append(["broken", "x", iso(NOW)])
@@ -423,14 +415,21 @@ class RunTests(unittest.TestCase):
         self.assertFalse(self.inbox.exists())
         self.assertIn("local Rex isn't running", (self.d / "state" / "sweep.log").read_text())
 
-    def test_filed_time_from_a_cd_into_the_lane_folder(self):
+    def test_filing_from_a_read_but_never_from_bash(self):
         folder = str(self.asks.parent)
-        line = call_with_result(NOW - dt.timedelta(hours=9), "bash", {
-            "command": f"cd {folder} && python3 - <<EOF\np='_asks.md'\n"
-                       "row='| P-5 | Nothing to check here | lane-a › PM | x | none | open |'\n"
-                       "open(p, 'a').write(row)\nEOF"})
+        row = "| P-5 | Nothing to check here | lane-a › PM | x | none | open |"
         with open(self.d / "sessions" / "s1" / "a.jsonl", "a") as f:
-            f.write(line + "\n")
+            # A bash write 20h ago: ignored (its target can't be told reliably).
+            f.write(call_with_result(NOW - dt.timedelta(hours=20), "bash", {
+                "command": f"cd {folder} && python3 - <<EOF\np='_asks.md'\nopen(p, 'a').write('{row}')\nEOF"}) + "\n")
+            # A read of the exact file 9h ago that shows the row: filed by then.
+            cid = "toolu_read_1"
+            f.write(json.dumps({"type": "message", "timestamp": iso(NOW - dt.timedelta(hours=9)), "message": {
+                "role": "assistant", "content": [{"type": "toolCall", "id": cid, "name": "read",
+                                                  "arguments": {"path": f"{folder}/_asks.md"}}]}}) + "\n")
+            f.write(json.dumps({"type": "message", "timestamp": iso(NOW - dt.timedelta(hours=9)), "message": {
+                "role": "toolResult", "toolCallId": cid, "toolName": "read", "isError": False,
+                "content": [{"type": "text", "text": "## Open\n" + row + "\n"}]}}) + "\n")
         out = self.run_sweep("--dry-run").stdout
         filed = sw.fmt_et(NOW - dt.timedelta(hours=9), sw.ZoneInfo("America/New_York"))
         self.assertRegex(out, r"\| P-5 \| open \| — \| " + re.escape(filed) + r" \|")

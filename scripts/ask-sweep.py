@@ -224,9 +224,12 @@ class SessionLogs:
     def prime(self, ask_keys: dict[str, str], draft_ids: set[str], lane_dirs: dict[str, str] | None = None) -> None:
         """ask_keys: {lane/id: id}. Scans only for what isn't cached yet.
 
-        Filed time: the earliest log line that has the row (`| P-020 |`),
-        `_asks.md`, and that lane's `<lane>/_asks.md` or its folder's full path
-        (a PM may `cd` into the folder first), i.e. the PM writing it.
+        Filed time: the earliest of a successful `edit`/`write` whose path is
+        exactly that lane's _asks.md and which inserts the row, and a
+        successful `read` of that exact file whose output shows the row. Bash
+        commands aren't parsed: their write targets can't be told reliably.
+        A read only ever shows a row after it was filed, so the time is never
+        too early; at worst a signal is missed.
         Draft destination: only a draft tool's own result (a codemode or MCP
         tool result that created a draft), never a note, grep or quote."""
         need_asks = {k: v for k, v in ask_keys.items() if k not in self.cache["filed"]}
@@ -247,11 +250,16 @@ class SessionLogs:
         for f in filter(None, hits):
             pending: list[tuple[str, str, dt.datetime]] = []   # (tool call id, lane/id, time): a write, if it succeeded
             ok_ids: set[str] = set()
+            reads: dict[str, str] = {}                         # read call id -> "read:<path>"
+            observed: list[tuple[str, dt.datetime]] = []       # (lane/id, time) a read showed the row
             with contextlib.suppress(OSError):
                 with open(f, errors="replace") as fh:
                     for line in fh:
-                        if "| " in line and "_asks.md" in line and '"toolCall"' in line:
+                        if "_asks.md" in line and '"toolCall"' in line:
                             for call_id, dest, inserted in tool_call_writes(line):
+                                if dest.startswith("read:"):
+                                    reads[call_id] = dest
+                                    continue
                                 for k, i in need_asks.items():
                                     lane = k.split("/", 1)[0]
                                     if has_full_row(inserted, i) and writes_lane_asks(dest, (lane_dirs or {}).get(lane)):
@@ -261,6 +269,16 @@ class SessionLogs:
                         ok_id = successful_result_id(line)
                         if ok_id:
                             ok_ids.add(ok_id)
+                            if ok_id in reads and "| " in line:
+                                # A read of the lane's file that shows the row: it was filed by then.
+                                text = result_text(line)
+                                for k, i in need_asks.items():
+                                    lane = k.split("/", 1)[0]
+                                    if has_full_row(json.dumps(text), i) and \
+                                            writes_lane_asks("path:" + reads[ok_id][5:], (lane_dirs or {}).get(lane)):
+                                        at = line_time(line)
+                                        if at:
+                                            observed.append((k, at))
                         if need_drafts and is_draft_creation(line):
                             for d in need_drafts:
                                 if d in line:
@@ -270,6 +288,9 @@ class SessionLogs:
                                         drafts[d] = {**found, "created_at": at.isoformat()}
             for call_id, k, at in pending:
                 if call_id in ok_ids and (k not in filed or at < filed[k]):
+                    filed[k] = at
+            for k, at in observed:
+                if k not in filed or at < filed[k]:
                     filed[k] = at
         for k in need_asks:
             if k in filed:
@@ -388,9 +409,8 @@ def tool_call_writes(line: str) -> list[tuple[str, str, str]]:
 
     edit: only its new text, and only if the row isn't already in its old text
     (an edit that removes or moves a row doesn't file it). write: its content.
-    bash: the command, only if it writes into an _asks.md (sed -i on it, a
-    redirect into it, or a script opening it for writing). The path is checked
-    by the caller."""
+    read: its path (destination "read:…"), so its result can be checked.
+    The path is checked by the caller."""
     try:
         msg = json.loads(line).get("message") or {}
     except json.JSONDecodeError:
@@ -410,11 +430,17 @@ def tool_call_writes(line: str) -> list[tuple[str, str, str]]:
             out.append((c["id"], "path:" + str(a.get("path", "")), json.dumps({"newText": new, "_old": old})))
         elif name == "write":
             out.append((c["id"], "path:" + str(a.get("path", "")), json.dumps({"content": a.get("content", "")})))
-        elif name == "bash":
-            cmd = str(a.get("command", ""))
-            if BASH_WRITE_RE.search(cmd):
-                out.append((c["id"], "bash:" + cmd, json.dumps({"command": cmd})))
+        elif name == "read":
+            out.append((c["id"], "read:" + str(a.get("path", "")), ""))
     return out
+
+
+def result_text(line: str) -> str:
+    try:
+        msg = json.loads(line).get("message") or {}
+    except json.JSONDecodeError:
+        return ""
+    return "\n".join(str(c.get("text", "")) for c in msg.get("content") or [] if isinstance(c, dict))
 
 
 def successful_result_id(line: str) -> str | None:
@@ -428,12 +454,6 @@ def successful_result_id(line: str) -> str | None:
     if msg.get("role") == "toolResult" and not msg.get("isError") and msg.get("toolCallId"):
         return str(msg["toolCallId"])
     return None
-
-
-# bash writes *into an _asks.md*: sed -i on it, a redirect into it, or a script opening it for writing.
-BASH_WRITE_RE = re.compile(r"sed\s+-i[^|;&\n]*_asks\.md|>>?\s*[\w./'\"-]*_asks\.md"
-                           r"|open\(\s*['\"][^'\"]*_asks\.md['\"]\s*,\s*['\"][wa]"
-                           r"|\bp\s*=\s*['\"][^'\"]*_asks\.md['\"][\s\S]*open\(\s*p\s*,\s*['\"][wa]")
 
 
 def has_full_row(args: str, ask_id: str) -> bool:
@@ -452,10 +472,8 @@ def has_full_row(args: str, ask_id: str) -> bool:
 def writes_lane_asks(dest: str, folder: str | None) -> bool:
     """The write's destination is exactly this lane's _asks.md.
 
-    edit/write ("path:…"): the path, normalized, is that file, or a relative
-    path whose last components (at least the lane folder and the file) match
-    it. bash ("bash:…"): one of the files the command actually writes
-    (bash_write_destinations) is that file."""
+    The path, normalized, is that file, or a relative path whose last
+    components (at least the lane folder and the file) match it."""
     if not folder:
         return False
     target = os.path.normpath(folder + "/_asks.md")
@@ -465,48 +483,7 @@ def writes_lane_asks(dest: str, folder: str | None) -> bool:
             return os.path.normpath(path) == target
         parts = [x for x in os.path.normpath(path).split(os.sep) if x not in ("..", ".")]
         return len(parts) >= 2 and target.split(os.sep)[-len(parts):] == parts
-    cmd = dest[5:] if dest.startswith("bash:") else dest
-    return target in bash_write_destinations(cmd)
-
-
-_END = r"(?![\w.-])"   # the whole filename: `_asks.md.bak` or `_asks.md-old` is another file
-BASH_DEST_RES = (
-    re.compile(r"sed\s+-i[^;&|\n]*?(?<![\w/.-])((?:/|\.{1,2}/)?[\w./-]*_asks\.md)" + _END),     # sed -i … FILE
-    re.compile(r">>?\s*(['\"]?)((?:/|\.{1,2}/)?[\w./-]*_asks\.md)\1" + _END),                  # > FILE, >> FILE
-    re.compile(r"open\(\s*['\"]((?:/|\.{1,2}/)?[\w./-]*_asks\.md)['\"]\s*,\s*['\"][wa]"),    # open('FILE', 'w')
-)
-P_ASSIGN_RE = re.compile(r"\bp\s*=\s*['\"]([^'\"]*)['\"]")   # every assignment to p, whatever the file
-P_OPEN_RE = re.compile(r"open\(\s*p\s*,\s*['\"][wa]")
-CD_RE = re.compile(r"\bcd\s+(['\"]?)(/[^\s'\";&|]+)\1")
-
-
-def bash_write_destinations(cmd: str) -> set[str]:
-    """The files a bash command writes as _asks.md, as absolute paths.
-
-    Only real write targets count: sed -i's files, redirect targets,
-    open(…, 'w'/'a') and `p = '…_asks.md'` used as open(p, 'w'/'a'). A
-    relative one is resolved against the last absolute `cd` before it; if
-    there is none, it can't be placed and is left out. A file that is only
-    read or mentioned is never a destination."""
-    found: list[tuple[int, str]] = []
-    for rx in BASH_DEST_RES:
-        for m in rx.finditer(cmd):
-            found.append((m.start(), m.group(m.lastindex)))
-    assigns = list(P_ASSIGN_RE.finditer(cmd))
-    for o in P_OPEN_RE.finditer(cmd):
-        # The value p has at this open: the last assignment before it.
-        before = [a for a in assigns if a.start() < o.start()]
-        if before and re.fullmatch(r"(?:/|\.{1,2}/)?[\w./-]*_asks\.md", before[-1].group(1)):
-            found.append((before[-1].start(), before[-1].group(1)))
-    out = set()
-    for pos, f in found:
-        if os.path.isabs(f):
-            out.add(os.path.normpath(f))
-            continue
-        cds = list(CD_RE.finditer(cmd[:pos]))
-        if cds:
-            out.add(os.path.normpath(os.path.join(cds[-1].group(2), f)))
-    return out
+    return False
 
 
 def line_time(line: str) -> dt.datetime | None:
@@ -849,7 +826,9 @@ def sweep(cfg: Config, state_dir: Path, dry_run: bool, all_rows: bool = False) -
         for a in lane_asks[lane.name]:
             key = f"{lane.name}/{a.id}"
             first_seen.setdefault(key, now.isoformat())
-            filed = logs.filed_at(key)
+            # The sweep's own first sighting of the row is never earlier than its filing,
+            # so it stands in when the logs don't show a structured write or read.
+            filed = logs.filed_at(key) or parse_iso(first_seen[key])
             ev_s, sent, n_drafts = slack_signals(cfg, a, logs, filed, claimed)
             ev_t, t_done, n_todos = todoist_signals(cfg, a)
             ev = ev_s + ev_t + github_signals(cfg, a, filed, known_repos) + \
