@@ -51,10 +51,22 @@ def log_link_before(at, draft, chan, thread=None):
     return creation_line(at, {"x": inner}, [(chan, thread)])
 
 
-def log_row(at, row, folder):
-    """The lane PM writing a row into its _asks.md."""
-    return json.dumps({"type": "message", "timestamp": iso(at), "message": {"role": "assistant", "content": [
-        {"type": "toolCall", "name": "edit", "arguments": {"path": f"{folder}/_asks.md", "newText": row}}]}})
+_ids = iter(range(1, 10_000))
+
+
+def call_with_result(at, name, arguments, ok=True):
+    """An assistant tool call and its result, as two log lines."""
+    cid = f"toolu_{next(_ids)}"
+    call = json.dumps({"type": "message", "timestamp": iso(at), "message": {"role": "assistant", "content": [
+        {"type": "toolCall", "id": cid, "name": name, "arguments": arguments}]}})
+    result = json.dumps({"type": "message", "timestamp": iso(at), "message": {
+        "role": "toolResult", "toolCallId": cid, "toolName": name, "isError": not ok, "content": [{"type": "text", "text": "ok"}]}})
+    return call + "\n" + result
+
+
+def log_row(at, row, folder, ok=True):
+    """The lane PM writing a row into its _asks.md (an edit that adds it)."""
+    return call_with_result(at, "edit", {"path": f"{folder}/_asks.md", "oldText": "## Open\n", "newText": "## Open\n" + row}, ok)
 
 
 class UnitTests(unittest.TestCase):
@@ -399,11 +411,10 @@ class RunTests(unittest.TestCase):
 
     def test_filed_time_from_a_cd_into_the_lane_folder(self):
         folder = str(self.asks.parent)
-        line = json.dumps({"type": "message", "timestamp": iso(NOW - dt.timedelta(hours=9)), "message": {
-            "role": "assistant", "content": [{"type": "toolCall", "name": "bash", "arguments": {
-                "command": f"cd {folder} && python3 - <<EOF\\np='_asks.md'\\n"
-                           "row='| P-5 | Nothing to check here | lane-a › PM | x | none | open |'\\n"
-                           "open(p, 'a').write(row)\\nEOF"}}]}})
+        line = call_with_result(NOW - dt.timedelta(hours=9), "bash", {
+            "command": f"cd {folder} && python3 - <<EOF\np='_asks.md'\n"
+                       "row='| P-5 | Nothing to check here | lane-a › PM | x | none | open |'\n"
+                       "open(p, 'a').write(row)\nEOF"})
         with open(self.d / "sessions" / "s1" / "a.jsonl", "a") as f:
             f.write(line + "\n")
         out = self.run_sweep("--dry-run").stdout
@@ -413,9 +424,14 @@ class RunTests(unittest.TestCase):
     def test_a_search_is_not_a_filing(self):
         folder = str(self.asks.parent)
         early = NOW - dt.timedelta(hours=20)
-        grep = json.dumps({"type": "message", "timestamp": iso(early), "message": {"role": "assistant", "content": [
-            {"type": "toolCall", "name": "bash", "arguments": {
-                "command": f"grep '| P-2 | Keep the comment on Widgets #10 or delete it? | lane-a › PM | keep | none | open |' {folder}/_asks.md"}}]}})
+        row = "| P-2 | Keep the comment on Widgets #10 or delete it? | lane-a › PM | keep | none | open |"
+        grep = "\n".join([
+            call_with_result(early, "bash", {"command": f"grep '{row}' {folder}/_asks.md"}),
+            call_with_result(early, "bash", {"command": f"grep '{row}' {folder}/_asks.md | tee /tmp/x.md"}),
+            # An edit that removes the row, and a failed write, don't file it either.
+            call_with_result(early, "edit", {"path": f"{folder}/_asks.md", "oldText": row, "newText": ""}),
+            log_row(early, row, folder, ok=False),
+        ])
         with open(self.d / "sessions" / "s1" / "a.jsonl", "a") as f:
             f.write(grep + "\n")
         out = self.run_sweep("--dry-run").stdout
@@ -443,6 +459,30 @@ class RunTests(unittest.TestCase):
         line = json.loads(log_info_after(NOW, "Dr0AAAAAAAAA", "D0DAN00001", "Dan"))
         line["message"]["isError"] = True
         self.assertIsNone(sw.draft_destination(json.dumps(line), "Dr0AAAAAAAAA"))
+        nested = json.loads(log_info_after(NOW, "Dr0AAAAAAAAA", "D0DAN00001", "Dan"))
+        nested["message"]["details"]["calls"][0].update(status="error", error="channel_not_found")
+        self.assertIsNone(sw.draft_destination(json.dumps(nested), "Dr0AAAAAAAAA"))
+
+    def test_a_reply_stays_with_its_draft_across_runs(self):
+        made = NOW - dt.timedelta(hours=7)
+        rows = self.asks_text.replace("| P-5 | Nothing to check here |", "| P-5 | Send `Dr0GGGGGGGGG` |")
+        self.asks.write_text(rows)
+        with open(self.d / "sessions" / "s1" / "a.jsonl", "a") as f:
+            f.write(log_info_after(made, "Dr0GGGGGGGGG", "D0DAN00001", "Dan Example") + "\n")
+        # Run 1: Noah's one message in Dan's DM goes to P-1's draft Dr0AAAAAAAAA (first in the file).
+        self.assertEqual(self.run_sweep().returncode, 0)
+        # P-1 is closed; run 2 must not hand that same message to P-5's draft.
+        self.asks.write_text(rows.replace("| P-1 | Send your drafts: Dan `Dr0AAAAAAAAA` and Brian `Dr0CCCCCCCCC` | lane-a › PM | wait | none | open |",
+                                          "| P-1 | Send your drafts: Dan `Dr0AAAAAAAAA` and Brian `Dr0CCCCCCCCC` | lane-a › PM | wait | none | answered |"))
+        out = self.run_sweep("--dry-run").stdout
+        self.assertNotRegex(out, r"\| P-5 \| open \| done \|")
+
+    def test_hard_linked_log_is_refused(self):
+        state = self.d / "state"
+        state.mkdir()
+        os.link(self.asks, state / "sweep.log")
+        self.assertNotEqual(self.run_sweep().returncode, 0)
+        self.assertEqual(self.asks.read_text(), self.asks_text)
 
     def test_shim_refuses_autostart_and_pm_to_must_be_a_name(self):
         cfg = json.loads(self.config.read_text())

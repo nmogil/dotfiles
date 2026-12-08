@@ -37,6 +37,7 @@ import json
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
@@ -244,17 +245,22 @@ class SessionLogs:
         filed: dict[str, dt.datetime] = {}
         drafts: dict[str, dict[str, Any]] = {}
         for f in filter(None, hits):
+            pending: list[tuple[str, str, dt.datetime]] = []   # (tool call id, lane/id, time): a write, if it succeeded
+            ok_ids: set[str] = set()
             with contextlib.suppress(OSError):
                 with open(f, errors="replace") as fh:
                     for line in fh:
                         if "| " in line and "_asks.md" in line and '"toolCall"' in line:
-                            for args in tool_call_args(line):
+                            for call_id, inserted in tool_call_writes(line):
                                 for k, i in need_asks.items():
                                     lane = k.split("/", 1)[0]
-                                    if has_full_row(args, i) and writes_lane_asks(args, (lane_dirs or {}).get(lane)):
+                                    if has_full_row(inserted, i) and writes_lane_asks(inserted, (lane_dirs or {}).get(lane)):
                                         at = line_time(line)
-                                        if at and (k not in filed or at < filed[k]):
-                                            filed[k] = at
+                                        if at:
+                                            pending.append((call_id, k, at))
+                        ok_id = successful_result_id(line)
+                        if ok_id:
+                            ok_ids.add(ok_id)
                         if need_drafts and is_draft_creation(line):
                             for d in need_drafts:
                                 if d in line:
@@ -262,6 +268,9 @@ class SessionLogs:
                                     at = line_time(line)
                                     if found and at and (d not in drafts or at < parse_iso(drafts[d]["created_at"])):
                                         drafts[d] = {**found, "created_at": at.isoformat()}
+            for call_id, k, at in pending:
+                if call_id in ok_ids and (k not in filed or at < filed[k]):
+                    filed[k] = at
         for k in need_asks:
             if k in filed:
                 self.cache["filed"][k] = filed[k].isoformat()
@@ -322,6 +331,8 @@ def draft_calls(line: str) -> list[dict[str, Any]] | None:
     for c in (msg.get("details") or {}).get("calls") or []:
         if not str(c.get("name", "")).endswith("slack_send_message_draft"):
             continue
+        if c.get("error") or c.get("status") not in (None, "ok"):
+            continue   # that draft call failed
         args = c.get("args") if isinstance(c.get("args"), str) else json.dumps(c.get("args") or {})
         ch, th = ARG_CHANNEL_RE.search(args), ARG_THREAD_RE.search(args)
         if ch:
@@ -369,8 +380,14 @@ def parse_iso(s: Any) -> dt.datetime | None:
     return None
 
 
-def tool_call_args(line: str) -> list[str]:
-    """The arguments of each tool call an assistant line makes, as JSON text."""
+def tool_call_writes(line: str) -> list[tuple[str, str]]:
+    """(tool call id, text it writes) for each call in an assistant line that writes a file.
+
+    edit: only its new text, and only if the row isn't already in its old text
+    (an edit that removes or moves a row doesn't file it). write: its content.
+    bash: the command, only if it writes into an _asks.md (sed -i on it, a
+    redirect into it, or a script opening it for writing). The path is checked
+    by the caller."""
     try:
         msg = json.loads(line).get("message") or {}
     except json.JSONDecodeError:
@@ -379,21 +396,48 @@ def tool_call_args(line: str) -> list[str]:
         return []
     out = []
     for c in msg.get("content") or []:
-        if not (isinstance(c, dict) and c.get("type") == "toolCall" and c.get("name") in ("edit", "write", "bash")):
+        if not (isinstance(c, dict) and c.get("type") == "toolCall" and c.get("id")):
             continue
-        args = json.dumps(c.get("arguments") or {})
-        # A bash call only counts if it writes something (sed -i, a redirect, a script's write), not a search.
-        if c.get("name") == "bash" and not BASH_WRITE_RE.search(args):
-            continue
-        out.append(args)
+        a = c.get("arguments") or {}
+        name = c.get("name")
+        if name == "edit":
+            edits = a.get("edits") if isinstance(a.get("edits"), list) else [a]
+            new = "\n".join(str(e.get("newText", "")) for e in edits if isinstance(e, dict))
+            old = "\n".join(str(e.get("oldText", "")) for e in edits if isinstance(e, dict))
+            out.append((c["id"], json.dumps({"path": a.get("path", ""), "newText": new, "_old": old})))
+        elif name == "write":
+            out.append((c["id"], json.dumps({"path": a.get("path", ""), "content": a.get("content", "")})))
+        elif name == "bash":
+            cmd = str(a.get("command", ""))
+            if BASH_WRITE_RE.search(cmd):
+                out.append((c["id"], json.dumps({"command": cmd})))
     return out
 
 
-BASH_WRITE_RE = re.compile(r"sed\s+-i|>>?\s*[\w./'\"-]*_asks\.md|\.write\(|\bwrite_text\(|\btee\b|\bmv\s")
+def successful_result_id(line: str) -> str | None:
+    """The tool call id a successful tool result answers, or None."""
+    if '"toolResult"' not in line:
+        return None
+    try:
+        msg = json.loads(line).get("message") or {}
+    except json.JSONDecodeError:
+        return None
+    if msg.get("role") == "toolResult" and not msg.get("isError") and msg.get("toolCallId"):
+        return str(msg["toolCallId"])
+    return None
+
+
+# bash writes *into an _asks.md*: sed -i on it, a redirect into it, or a script opening it for writing.
+BASH_WRITE_RE = re.compile(r"sed\s+-i[^|;&\n]*_asks\.md|>>?\s*[\w./'\"-]*_asks\.md"
+                           r"|open\(\s*(?:['\"][^'\"]*_asks\.md['\"]|p)\s*,\s*['\"][wa]")
 
 
 def has_full_row(args: str, ask_id: str) -> bool:
-    """The call carries the whole row (id and five more cells), not just a mention of its id."""
+    """The call carries the whole row (id and five more cells), not just a mention of its id,
+    and (for an edit) the row wasn't already in the text it replaced."""
+    with contextlib.suppress(json.JSONDecodeError, TypeError, AttributeError):
+        if f"| {ask_id} |" in (json.loads(args).get("_old") or ""):
+            return False
     m = re.search(r"\| " + re.escape(ask_id) + r" \|", args)
     if not m:
         return False
@@ -740,7 +784,10 @@ def sweep(cfg: Config, state_dir: Path, dry_run: bool, all_rows: bool = False) -
     tabs, default_machine = read_tabs(cfg, log)
 
     results: list[Result] = []
-    claimed: dict[tuple[str, str], str] = {}
+    # Which draft each Slack message confirmed, kept across runs: one reply never
+    # confirms a second draft, even after the first ask is closed.
+    stored = state.setdefault("claims", {})
+    claimed: dict[tuple[str, str], str] = {tuple(k.split(" ", 1)): v for k, v in stored.items()}
     first_seen = state.setdefault("first_seen", {})
     for lane in cfg.lanes:
         for a in lane_asks[lane.name]:
@@ -753,6 +800,7 @@ def sweep(cfg: Config, state_dir: Path, dry_run: bool, all_rows: bool = False) -
                 tab_signals(cfg, a, tabs, default_machine, now) + deadline_signal(cfg, a, now)
             results.append(Result(lane.name, a, filed, ev, decide(sent, n_drafts, t_done, n_todos, ev)))
 
+    state["claims"] = {f"{c} {ts}": d for (c, ts), d in claimed.items()}
     report = render_report(results, cfg, now, log)
     if dry_run:
         sys.stdout.write(report)
@@ -827,8 +875,13 @@ def replace_file(path: Path, text: str) -> None:
 
 
 def open_append_nofollow(path: Path):
-    """Append to a regular file; a symlink there is refused (O_NOFOLLOW), not followed."""
+    """Append to a regular file of our own: a symlink (O_NOFOLLOW), a non-regular
+    file or a file with other hard links (it could be another file, like _asks.md) is refused."""
     fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        os.close(fd)
+        raise OSError(f"{path} is not a plain file of its own (links: {st.st_nlink}); refusing to write")
     return os.fdopen(fd, "a")
 
 

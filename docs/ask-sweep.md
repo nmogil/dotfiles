@@ -16,8 +16,8 @@ runs it every 20 minutes.
 | The tab is gone or idle | The row's `from` tab: no longer exists, or every pane reports idle or done, with a time, for `tab_idle_hours` (48). Only for a machine that was read in full this run | Rex `session.list` / `session.view` / `program_status` (no screens) |
 | Past its deadline | More than a day past the deadline | `_asks.md` |
 
-- **When an ask was filed:** the first `edit`, `write` or writing `bash` call (`sed -i`, a redirect, a script's write) that carries its whole row into exactly that lane's `_asks.md` (its full path, or `cd <lane folder>` and then `_asks.md`). Searches and reads don't count. If no write is found, the filing time stays unknown and PRs aren't judged.
-- **Where a draft went:** the codemode result that created the draft. Its text names the draft's conversation, which must match one of the draft-tool calls recorded in the same result; that call gives the thread. Notes, greps, searches, quotes and failed calls don't count. Two drafts to one conversation in different threads can't be told apart; they only flag. One message from Noah confirms one draft only.
+- **When an ask was filed:** the first successful tool call that inserts its whole row into exactly that lane's `_asks.md` (its full path, or `cd <lane folder>` and then `_asks.md`): an `edit` whose new text has the row and whose old text didn't, a `write`, or a `bash` call that writes into `_asks.md` (`sed -i` on it, a redirect into it, a script opening it for writing). Searches, reads, edits that remove the row and failed calls don't count. If no such write is found, the filing time stays unknown and PRs aren't judged.
+- **Where a draft went:** the codemode result that created the draft. Its text names the draft's conversation, which must match one of the draft-tool calls recorded in the same result; that call gives the thread. Notes, greps, searches, quotes and failed calls don't count. Two drafts to one conversation in different threads can't be told apart; they only flag. One message from Noah confirms one draft only, and that pairing is kept across runs, so it can't confirm another draft after the first ask closes. Failed draft calls (an error status) are ignored.
 - **No destination in the logs:** the DM is found by the one person the row names ("send Robin draft", "DM with Kim"). That match is weaker: only messages after the ask was filed count, and it can only flag the ask, never close it.
 - Noah's Slack token can't list or search DMs (`im:read` and `search:read` are missing), so the logs are the map.
 
@@ -41,7 +41,8 @@ an interrupted run never re-sends what already went out.
 
 The report lists every open row with what was checked. A real run writes it
 to `~/.local/state/ask-sweep/report.md` and nowhere else; `--dry-run` prints it.
-State files are replaced or opened without following symlinks.
+State files are replaced atomically, or (the log and lock) opened without
+following symlinks and refused if hard-linked elsewhere.
 
 ## Run it
 
