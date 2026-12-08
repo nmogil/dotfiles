@@ -98,10 +98,12 @@ class UnitTests(unittest.TestCase):
         self.assertTrue(sw.draft_destination(amb, "Dr0EEEEEEEEE")["ambiguous"])
 
     def test_writes_lane_asks_is_exact(self):
-        self.assertTrue(sw.writes_lane_asks(json.dumps({"path": "/v/team/_asks.md"}), "/v/team"))
-        self.assertFalse(sw.writes_lane_asks(json.dumps({"path": "/v/example-team/_asks.md"}), "/v/team"))
-        self.assertTrue(sw.writes_lane_asks(json.dumps({"command": "cd /v/team && sed -i s/x/y/ _asks.md"}), "/v/team"))
-        self.assertFalse(sw.writes_lane_asks(json.dumps({"command": "cd /v/team-b && sed -i s/x/y/ _asks.md"}), "/v/team"))
+        self.assertTrue(sw.writes_lane_asks("path:/v/team/_asks.md", "/v/team"))
+        self.assertTrue(sw.writes_lane_asks("path:../../v/team/_asks.md", "/v/team"))
+        self.assertFalse(sw.writes_lane_asks("path:/v/example-team/_asks.md", "/v/team"))
+        self.assertFalse(sw.writes_lane_asks("path:/v/team/review.md", "/v/team"))
+        self.assertTrue(sw.writes_lane_asks("bash:cd /v/team && sed -i s/x/y/ _asks.md", "/v/team"))
+        self.assertFalse(sw.writes_lane_asks("bash:cd /v/team-b && sed -i s/x/y/ _asks.md", "/v/team"))
 
     def test_pr_refs(self):
         cfg = config_obj(repos={"partnerrepo": "partner/partnerrepo"})
@@ -431,6 +433,9 @@ class RunTests(unittest.TestCase):
             # An edit that removes the row, and a failed write, don't file it either.
             call_with_result(early, "edit", {"path": f"{folder}/_asks.md", "oldText": row, "newText": ""}),
             log_row(early, row, folder, ok=False),
+            # A successful write to another file that quotes the asks path and the row.
+            call_with_result(early, "write", {"path": f"{folder}/review.md", "content": f"See {folder}/_asks.md:\n{row}\n"}),
+            call_with_result(early, "bash", {"command": f"p='{folder}/review.md'; s='{row} from {folder}/_asks.md'; open(p, 'w').write(s)"}),
         ])
         with open(self.d / "sessions" / "s1" / "a.jsonl", "a") as f:
             f.write(grep + "\n")
@@ -476,6 +481,16 @@ class RunTests(unittest.TestCase):
                                           "| P-1 | Send your drafts: Dan `Dr0AAAAAAAAA` and Brian `Dr0CCCCCCCCC` | lane-a › PM | wait | none | answered |"))
         out = self.run_sweep("--dry-run").stdout
         self.assertNotRegex(out, r"\| P-5 \| open \| done \|")
+
+    def test_a_weak_match_never_reserves_a_reply(self):
+        # P-5 names Dan only by name (no draft destination in the logs); P-1's Dan draft is known.
+        weak = "| P-5 | Send the draft `Dr0ZZZZZZZZZ`: draft to Dan | lane-a › PM | x | none | open |"
+        lines = [l for l in self.asks_text.splitlines() if not l.startswith("| P-5 |")]
+        at = next(i for i, l in enumerate(lines) if l.startswith("| P-1 |"))
+        self.asks.write_text("\n".join(lines[:at] + [weak] + lines[at:]) + "\n")   # the weak row is checked first
+        out = self.run_sweep("--dry-run").stdout
+        self.assertRegex(out, r"\| P-5 \| open \| stale \|.*matched by name")  # the weak match flags
+        self.assertRegex(out, r"\| P-1 \| open \| done \|")                     # and doesn't take Dan's reply
 
     def test_hard_linked_log_is_refused(self):
         state = self.d / "state"

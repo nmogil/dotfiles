@@ -251,10 +251,10 @@ class SessionLogs:
                 with open(f, errors="replace") as fh:
                     for line in fh:
                         if "| " in line and "_asks.md" in line and '"toolCall"' in line:
-                            for call_id, inserted in tool_call_writes(line):
+                            for call_id, dest, inserted in tool_call_writes(line):
                                 for k, i in need_asks.items():
                                     lane = k.split("/", 1)[0]
-                                    if has_full_row(inserted, i) and writes_lane_asks(inserted, (lane_dirs or {}).get(lane)):
+                                    if has_full_row(inserted, i) and writes_lane_asks(dest, (lane_dirs or {}).get(lane)):
                                         at = line_time(line)
                                         if at:
                                             pending.append((call_id, k, at))
@@ -380,8 +380,11 @@ def parse_iso(s: Any) -> dt.datetime | None:
     return None
 
 
-def tool_call_writes(line: str) -> list[tuple[str, str]]:
-    """(tool call id, text it writes) for each call in an assistant line that writes a file.
+def tool_call_writes(line: str) -> list[tuple[str, str, str]]:
+    """(tool call id, destination, text it writes) for each call in an assistant line that writes a file.
+
+    The destination is checked apart from the text, so a write to another file
+    that merely quotes the asks path and a row doesn't count.
 
     edit: only its new text, and only if the row isn't already in its old text
     (an edit that removes or moves a row doesn't file it). write: its content.
@@ -404,13 +407,13 @@ def tool_call_writes(line: str) -> list[tuple[str, str]]:
             edits = a.get("edits") if isinstance(a.get("edits"), list) else [a]
             new = "\n".join(str(e.get("newText", "")) for e in edits if isinstance(e, dict))
             old = "\n".join(str(e.get("oldText", "")) for e in edits if isinstance(e, dict))
-            out.append((c["id"], json.dumps({"path": a.get("path", ""), "newText": new, "_old": old})))
+            out.append((c["id"], "path:" + str(a.get("path", "")), json.dumps({"newText": new, "_old": old})))
         elif name == "write":
-            out.append((c["id"], json.dumps({"path": a.get("path", ""), "content": a.get("content", "")})))
+            out.append((c["id"], "path:" + str(a.get("path", "")), json.dumps({"content": a.get("content", "")})))
         elif name == "bash":
             cmd = str(a.get("command", ""))
             if BASH_WRITE_RE.search(cmd):
-                out.append((c["id"], json.dumps({"command": cmd})))
+                out.append((c["id"], "bash:" + cmd, json.dumps({"command": cmd})))
     return out
 
 
@@ -429,7 +432,8 @@ def successful_result_id(line: str) -> str | None:
 
 # bash writes *into an _asks.md*: sed -i on it, a redirect into it, or a script opening it for writing.
 BASH_WRITE_RE = re.compile(r"sed\s+-i[^|;&\n]*_asks\.md|>>?\s*[\w./'\"-]*_asks\.md"
-                           r"|open\(\s*(?:['\"][^'\"]*_asks\.md['\"]|p)\s*,\s*['\"][wa]")
+                           r"|open\(\s*['\"][^'\"]*_asks\.md['\"]\s*,\s*['\"][wa]"
+                           r"|\bp\s*=\s*['\"][^'\"]*_asks\.md['\"][\s\S]*open\(\s*p\s*,\s*['\"][wa]")
 
 
 def has_full_row(args: str, ask_id: str) -> bool:
@@ -445,13 +449,26 @@ def has_full_row(args: str, ask_id: str) -> bool:
     return rest.count("|") >= 5
 
 
-def writes_lane_asks(args: str, folder: str | None) -> bool:
-    """The call names exactly this lane's _asks.md: its full path, or `cd <folder>` and then _asks.md."""
+def writes_lane_asks(dest: str, folder: str | None) -> bool:
+    """The write's destination is exactly this lane's _asks.md.
+
+    edit/write ("path:…"): the path, normalized, is that file, or a relative
+    path whose last components (at least the lane folder and the file) match
+    it. bash ("bash:…"): the command names the full path, or cds into the
+    exact lane folder and writes `_asks.md`."""
     if not folder:
         return False
-    full = re.escape(folder + "/_asks.md")
-    cd = r"\bcd\s+" + re.escape(folder) + r"(?=[\s;&|]|\\n|$)"
-    return bool(re.search(full + r"(?![\w.-])", args) or (re.search(cd, args) and re.search(r"(?<![\w/.-])_asks\.md", args)))
+    target = os.path.normpath(folder + "/_asks.md")
+    if dest.startswith("path:"):
+        path = dest[5:]
+        if os.path.isabs(path):
+            return os.path.normpath(path) == target
+        parts = [x for x in os.path.normpath(path).split(os.sep) if x not in ("..", ".")]
+        return len(parts) >= 2 and target.split(os.sep)[-len(parts):] == parts
+    cmd = dest[5:] if dest.startswith("bash:") else dest
+    full = re.escape(target)
+    cd = r"\bcd\s+" + re.escape(folder) + r"(?=[\s;&|]|$)"
+    return bool(re.search(full + r"(?![\w.-])", cmd) or (re.search(cd, cmd) and re.search(r"(?<![\w/.-])_asks\.md", cmd)))
 
 
 def line_time(line: str) -> dt.datetime | None:
@@ -509,7 +526,8 @@ def slack_signals(cfg: Config, ask, logs: SessionLogs, filed_at: dt.datetime | N
         where = f"{name}{' (thread)' if thread else ''}"
         if mine:
             m = mine[0]
-            claimed[(info["channel"], m["ts"])] = d
+            if not by_name:   # only a confirmed match reserves the message; a weak one just flags
+                claimed[(info["channel"], m["ts"])] = d
             text = " ".join((m.get("text") or "").split())[:70]
             if not by_name:
                 sent += 1
