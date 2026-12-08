@@ -7,6 +7,7 @@ tap "jurplel/tap"
 tap "vanducng/tap"
 
 # CLI Tools
+brew "btop"             # Terminal resource monitor (CPU, memory, disk, network, processes)
 brew "ca-certificates"
 brew "flyctl"
 brew "gh"
