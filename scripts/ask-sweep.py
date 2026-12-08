@@ -36,6 +36,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -121,7 +122,10 @@ def load_config(path: Path) -> Config:
     for l in raw.get("lanes") or []:
         if not isinstance(l, dict) or not isinstance(l.get("name"), str) or not isinstance(l.get("asks"), str):
             raise SystemExit("ask-sweep: each lane needs a name and an asks path")
-        lanes.append(Lane(l["name"], expand(l["asks"]), l.get("pm_inbox"), l.get("pm_to")))
+        pm_to = l.get("pm_to")
+        if pm_to is not None and not (isinstance(pm_to, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", pm_to)):
+            raise SystemExit(f"ask-sweep: lane {l['name']}: pm_to must be a Rex session name, not {pm_to!r}")
+        lanes.append(Lane(l["name"], expand(l["asks"]), l.get("pm_inbox"), pm_to))
     if not lanes:
         raise SystemExit("ask-sweep: config has no lanes")
     slack = raw.get("slack") or {}
@@ -247,7 +251,7 @@ class SessionLogs:
                             for args in tool_call_args(line):
                                 for k, i in need_asks.items():
                                     lane = k.split("/", 1)[0]
-                                    if f"| {i} |" in args and writes_lane_asks(args, (lane_dirs or {}).get(lane)):
+                                    if has_full_row(args, i) and writes_lane_asks(args, (lane_dirs or {}).get(lane)):
                                         at = line_time(line)
                                         if at and (k not in filed or at < filed[k]):
                                             filed[k] = at
@@ -312,7 +316,7 @@ def draft_calls(line: str) -> list[dict[str, Any]] | None:
         msg = json.loads(line).get("message") or {}
     except json.JSONDecodeError:
         return None
-    if msg.get("role") != "toolResult" or msg.get("toolName") != "codemode":
+    if msg.get("role") != "toolResult" or msg.get("toolName") != "codemode" or msg.get("isError"):
         return None
     calls = []
     for c in (msg.get("details") or {}).get("calls") or []:
@@ -373,8 +377,28 @@ def tool_call_args(line: str) -> list[str]:
         return []
     if msg.get("role") != "assistant":
         return []
-    return [json.dumps(c.get("arguments") or {}) for c in msg.get("content") or []
-            if isinstance(c, dict) and c.get("type") == "toolCall" and c.get("name") in ("edit", "write", "bash")]
+    out = []
+    for c in msg.get("content") or []:
+        if not (isinstance(c, dict) and c.get("type") == "toolCall" and c.get("name") in ("edit", "write", "bash")):
+            continue
+        args = json.dumps(c.get("arguments") or {})
+        # A bash call only counts if it writes something (sed -i, a redirect, a script's write), not a search.
+        if c.get("name") == "bash" and not BASH_WRITE_RE.search(args):
+            continue
+        out.append(args)
+    return out
+
+
+BASH_WRITE_RE = re.compile(r"sed\s+-i|>>?\s*[\w./'\"-]*_asks\.md|\.write\(|\bwrite_text\(|\btee\b|\bmv\s")
+
+
+def has_full_row(args: str, ask_id: str) -> bool:
+    """The call carries the whole row (id and five more cells), not just a mention of its id."""
+    m = re.search(r"\| " + re.escape(ask_id) + r" \|", args)
+    if not m:
+        return False
+    rest = re.split(r"\\n|\n", args[m.end():], maxsplit=1)[0]
+    return rest.count("|") >= 5
 
 
 def writes_lane_asks(args: str, folder: str | None) -> bool:
@@ -395,12 +419,16 @@ def line_time(line: str) -> dt.datetime | None:
 # Signals
 
 
-def slack_signals(cfg: Config, ask, logs: SessionLogs, filed_at: dt.datetime | None) -> tuple[list[Evidence], int, int]:
+def slack_signals(cfg: Config, ask, logs: SessionLogs, filed_at: dt.datetime | None,
+                  claimed: dict[tuple[str, str], str] | None = None) -> tuple[list[Evidence], int, int]:
     """Evidence per Slack draft the ask names: did Noah post where that draft was, after it was made?
 
     A draft made in a thread only counts a reply from Noah in that thread; a
-    top-level draft only a top-level message. A draft found only by the
-    person's name counts messages after the ask was filed, and only flags."""
+    top-level draft only a top-level message. One message confirms one draft
+    only: `claimed` (shared across the run) remembers which draft took it. A
+    draft found only by the person's name counts messages after the ask was
+    filed, and only flags."""
+    claimed = {} if claimed is None else claimed
     out: list[Evidence] = []
     drafts = DRAFT_RE.findall(ask.ask + " " + ask.status_text)
     ask_threads = THREAD_RE.findall(ask.ask)
@@ -427,7 +455,8 @@ def slack_signals(cfg: Config, ask, logs: SessionLogs, filed_at: dt.datetime | N
         msgs = [] if err else data.get("messages", [])
         if thread:
             msgs = [m for m in msgs if m.get("ts") != thread]   # the thread's parent isn't a reply
-        mine = sorted((m for m in msgs if m.get("user") == cfg.noah_slack_user and float(m.get("ts", 0)) > since.timestamp()),
+        mine = sorted((m for m in msgs if m.get("user") == cfg.noah_slack_user and float(m.get("ts", 0)) > since.timestamp()
+                       and claimed.get((info["channel"], m["ts"]), d) == d),
                       key=lambda m: float(m["ts"]))
         name = info.get("name") or logs.known_dms().get(info["channel"])
         if not name:
@@ -436,6 +465,7 @@ def slack_signals(cfg: Config, ask, logs: SessionLogs, filed_at: dt.datetime | N
         where = f"{name}{' (thread)' if thread else ''}"
         if mine:
             m = mine[0]
+            claimed[(info["channel"], m["ts"])] = d
             text = " ".join((m.get("text") or "").split())[:70]
             if not by_name:
                 sent += 1
@@ -656,7 +686,9 @@ def post(lane: Lane, line: str, cfg: Config) -> str | None:
     real_rex = rex_binary(cfg)
     with tempfile.TemporaryDirectory(prefix="ask-sweep-") as shim_dir:
         shim = Path(shim_dir) / "rex"
-        shim.write_text(f"#!/bin/sh\nexec {json.dumps(real_rex)} --autostart=false \"$@\"\n")
+        shim.write_text("#!/bin/sh\n"
+                        'for a in "$@"; do case "$a" in --autostart*) echo "rex shim: refusing $a" >&2; exit 2;; esac; done\n'
+                        f'exec {shlex.quote(real_rex)} --autostart=false "$@"\n')
         shim.chmod(0o755)
         env = dict(os.environ, PATH=f"{shim_dir}:{os.environ.get('PATH', '')}")
         argv = [str(expand(lane.pm_inbox))] + (["--to", lane.pm_to] if lane.pm_to else []) + ["ask-sweep", line]
@@ -708,13 +740,14 @@ def sweep(cfg: Config, state_dir: Path, dry_run: bool, all_rows: bool = False) -
     tabs, default_machine = read_tabs(cfg, log)
 
     results: list[Result] = []
+    claimed: dict[tuple[str, str], str] = {}
     first_seen = state.setdefault("first_seen", {})
     for lane in cfg.lanes:
         for a in lane_asks[lane.name]:
             key = f"{lane.name}/{a.id}"
             first_seen.setdefault(key, now.isoformat())
             filed = logs.filed_at(key)
-            ev_s, sent, n_drafts = slack_signals(cfg, a, logs, filed)
+            ev_s, sent, n_drafts = slack_signals(cfg, a, logs, filed, claimed)
             ev_t, t_done, n_todos = todoist_signals(cfg, a)
             ev = ev_s + ev_t + github_signals(cfg, a, filed, known_repos) + \
                 tab_signals(cfg, a, tabs, default_machine, now) + deadline_signal(cfg, a, now)
@@ -753,7 +786,7 @@ def sweep(cfg: Config, state_dir: Path, dry_run: bool, all_rows: bool = False) -
     delivered = 0
     rex_up = local_rex_up(cfg)
     state_dir.mkdir(parents=True, exist_ok=True)
-    (state_dir / "report.md").write_text(report)   # the latest report, in the sweep's own folder only
+    replace_file(state_dir / "report.md", report)   # the latest report, in the sweep's own folder only
     for lane, key, line, facts in messages:
         if not lane.pm_inbox:
             continue   # report only
@@ -777,12 +810,26 @@ def sweep(cfg: Config, state_dir: Path, dry_run: bool, all_rows: bool = False) -
     state["last_run"] = now.isoformat()
     save_state(state_dir, state)
     counts = " ".join(f"{l.name}={len(lane_asks[l.name])}" for l in cfg.lanes)
-    with open(state_dir / "sweep.log", "a") as f:
+    with open_append_nofollow(state_dir / "sweep.log") as f:
         f.write(f"{now:%Y-%m-%dT%H:%M:%SZ} sweep {counts} done={sum(r.verdict == DONE for r in results)} "
                 f"stale={sum(r.verdict == STALE for r in results)} posted={delivered}\n")
         for l in log:
             f.write(f"{now:%Y-%m-%dT%H:%M:%SZ}   {l}\n")
     return exit_code
+
+
+def replace_file(path: Path, text: str) -> None:
+    """Write via a temp file and rename: a symlink at `path` is replaced, never followed."""
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def open_append_nofollow(path: Path):
+    """Append to a regular file; a symlink there is refused (O_NOFOLLOW), not followed."""
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+    return os.fdopen(fd, "a")
 
 
 def save_state(state_dir: Path, state: dict[str, Any]) -> None:
@@ -831,7 +878,7 @@ def main(argv: list[str] | None = None) -> int:
         # Session-log facts are still cached in memory only.
         return sweep(cfg, args.state_dir, True, all_rows=args.all_rows)
     args.state_dir.mkdir(parents=True, exist_ok=True)
-    with open(args.state_dir / "run.lock", "a") as lock:
+    with open_append_nofollow(args.state_dir / "run.lock") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:

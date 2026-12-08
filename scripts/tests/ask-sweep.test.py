@@ -220,9 +220,7 @@ class RunTests(unittest.TestCase):
         logs.mkdir(parents=True)
         folder = str(self.asks.parent)
         (logs / "a.jsonl").write_text("\n".join([
-            log_row(filed, "| P-1 | Send your drafts | lane-a › PM |", folder),
-            log_row(filed, "| P-2 | Keep the comment |", folder), log_row(filed, "| P-3 | Rotate |", folder),
-            log_row(filed, "| P-4 | Send the Kim draft |", folder), log_row(filed, "| P-5 | Nothing |", folder),
+            *[log_row(filed, row, folder) for row in self.asks_text.splitlines() if row.startswith("| P-")],
             log_info_after(drafted, "Dr0AAAAAAAAA", "D0DAN00001", "Dan Example"),
             log_info_after(drafted, "Dr0CCCCCCCCC", "D0BRI00001", "Brian Example"),
             log_link_before(drafted, "Dr0BBBBBBBBB", "D0KIMX0001", thread="1700000000.000100"),
@@ -243,7 +241,7 @@ class RunTests(unittest.TestCase):
         }
         (d / "scenario.json").write_text(json.dumps(self.scenario))
         (d / "board.json").write_text(json.dumps({
-            "rex_bin": str(b / "rex"), "timeout_s": 5,
+            "rex_bin": str(b / "rex"), "timeout_s": 5, "retry_sleep_s": 0,
             "boards": {"main": {"path": str(d / "board.md")}},
             "hosts": [{"name": "hermes", "server": "local", "board": "main"}]}))
         self.config = d / "config.json"
@@ -403,12 +401,71 @@ class RunTests(unittest.TestCase):
         folder = str(self.asks.parent)
         line = json.dumps({"type": "message", "timestamp": iso(NOW - dt.timedelta(hours=9)), "message": {
             "role": "assistant", "content": [{"type": "toolCall", "name": "bash", "arguments": {
-                "command": f"cd {folder} && python3 - <<EOF\\np='_asks.md'\\nrow='| P-5 | Nothing |'\\nEOF"}}]}})
+                "command": f"cd {folder} && python3 - <<EOF\\np='_asks.md'\\n"
+                           "row='| P-5 | Nothing to check here | lane-a › PM | x | none | open |'\\n"
+                           "open(p, 'a').write(row)\\nEOF"}}]}})
         with open(self.d / "sessions" / "s1" / "a.jsonl", "a") as f:
             f.write(line + "\n")
         out = self.run_sweep("--dry-run").stdout
         filed = sw.fmt_et(NOW - dt.timedelta(hours=9), sw.ZoneInfo("America/New_York"))
-        self.assertRegex(out, r"\| P-5 \| open \| — \| " + re.escape(filed) + " \|")
+        self.assertRegex(out, r"\| P-5 \| open \| — \| " + re.escape(filed) + r" \|")
+
+    def test_a_search_is_not_a_filing(self):
+        folder = str(self.asks.parent)
+        early = NOW - dt.timedelta(hours=20)
+        grep = json.dumps({"type": "message", "timestamp": iso(early), "message": {"role": "assistant", "content": [
+            {"type": "toolCall", "name": "bash", "arguments": {
+                "command": f"grep '| P-2 | Keep the comment on Widgets #10 or delete it? | lane-a › PM | keep | none | open |' {folder}/_asks.md"}}]}})
+        with open(self.d / "sessions" / "s1" / "a.jsonl", "a") as f:
+            f.write(grep + "\n")
+        out = self.run_sweep("--dry-run").stdout
+        self.assertNotIn(sw.fmt_et(early, sw.ZoneInfo("America/New_York")), out)
+
+    def test_one_reply_confirms_one_draft(self):
+        # Two drafts made in the same thread of one DM; Noah replies once.
+        rows = self.asks_text.replace("| P-5 | Nothing to check here |",
+                                      "| P-5 | Send `Dr0GGGGGGGGG` and `Dr0HHHHHHHHH` |")
+        self.asks.write_text(rows)
+        made = NOW - dt.timedelta(hours=7)
+        both = creation_line(made, {"g": json.dumps({"draft_id": "Dr0GGGGGGGGG", "channel_info": {"channel_id": "D0TWO00001", "name": "Two"}}),
+                                    "h": json.dumps({"draft_id": "Dr0HHHHHHHHH", "channel_info": {"channel_id": "D0TWO00001", "name": "Two"}})},
+                             [("D0TWO00001", "1700000000.000200"), ("D0TWO00001", "1700000000.000200")])
+        with open(self.d / "sessions" / "s1" / "a.jsonl", "a") as f:
+            f.write(both + "\n")
+        self.scenario["slack"]["D0TWO00001"] = [{"user": NOAH, "ts": f"{(NOW - dt.timedelta(hours=1)).timestamp():.6f}",
+                                                "text": "one reply", "thread": "1700000000.000200"}]
+        (self.d / "scenario.json").write_text(json.dumps(self.scenario))
+        out = self.run_sweep("--dry-run").stdout
+        self.assertRegex(out, r"\| P-5 \| open \| stale \|")
+        self.assertEqual(out.split("| P-5 |")[1].split("\n")[0].count("Noah posted"), 1)
+
+    def test_failed_draft_call_is_ignored(self):
+        line = json.loads(log_info_after(NOW, "Dr0AAAAAAAAA", "D0DAN00001", "Dan"))
+        line["message"]["isError"] = True
+        self.assertIsNone(sw.draft_destination(json.dumps(line), "Dr0AAAAAAAAA"))
+
+    def test_shim_refuses_autostart_and_pm_to_must_be_a_name(self):
+        cfg = json.loads(self.config.read_text())
+        cfg["lanes"][0]["pm_to"] = "--autostart=true"
+        self.config.write_text(json.dumps(cfg))
+        r = self.run_sweep("--check-config")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("pm_to must be a Rex session name", r.stderr)
+        cfg["lanes"][0].pop("pm_to")
+        self.config.write_text(json.dumps(cfg))
+        (self.d / "bin" / "pm-inbox").write_text("#!/usr/bin/env bash\nrex --autostart=true session inspect admin || exit 7\n"
+                                                  "printf '%s\\n' \"$*\" >> \"$FAKE_INBOX\"\n")
+        self.assertEqual(self.run_sweep().returncode, 1)          # the shim refused, so pm-inbox failed
+        self.assertFalse(self.inbox.exists())
+
+    def test_state_files_never_follow_symlinks(self):
+        state = self.d / "state"
+        state.mkdir()
+        (state / "report.md").symlink_to(self.asks)
+        (state / "sweep.log").symlink_to(self.asks)
+        r = self.run_sweep()
+        self.assertEqual(self.asks.read_text(), self.asks_text)  # untouched either way
+        self.assertNotEqual(r.returncode, 0)                    # sweep.log symlink refused
 
     def test_all_rows_replay_needs_dry_run(self):
         self.assertEqual(self.run_sweep("--all-rows").returncode, 2)

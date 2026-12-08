@@ -16,8 +16,8 @@ runs it every 20 minutes.
 | The tab is gone or idle | The row's `from` tab: no longer exists, or every pane reports idle or done, with a time, for `tab_idle_hours` (48). Only for a machine that was read in full this run | Rex `session.list` / `session.view` / `program_status` (no screens) |
 | Past its deadline | More than a day past the deadline | `_asks.md` |
 
-- **When an ask was filed:** the first `edit`, `write` or `bash` call that writes its row (`| P-020 |`) into exactly that lane's `_asks.md` (its full path, or `cd <lane folder>` and then `_asks.md`).
-- **Where a draft went:** the codemode result that created the draft. Its text names the draft's conversation, which must match one of the draft-tool calls recorded in the same result; that call gives the thread. Notes, greps, searches and quotes of the same text don't count. Two drafts to one conversation in different threads can't be told apart; they only flag.
+- **When an ask was filed:** the first `edit`, `write` or writing `bash` call (`sed -i`, a redirect, a script's write) that carries its whole row into exactly that lane's `_asks.md` (its full path, or `cd <lane folder>` and then `_asks.md`). Searches and reads don't count. If no write is found, the filing time stays unknown and PRs aren't judged.
+- **Where a draft went:** the codemode result that created the draft. Its text names the draft's conversation, which must match one of the draft-tool calls recorded in the same result; that call gives the thread. Notes, greps, searches, quotes and failed calls don't count. Two drafts to one conversation in different threads can't be told apart; they only flag. One message from Noah confirms one draft only.
 - **No destination in the logs:** the DM is found by the one person the row names ("send Robin draft", "DM with Kim"). That match is weaker: only messages after the ask was filed count, and it can only flag the ask, never close it.
 - Noah's Slack token can't list or search DMs (`im:read` and `search:read` are missing), so the logs are the map.
 
@@ -34,12 +34,14 @@ A post that fails is retried next run, and the run exits 1.
 
 pm-inbox looks the PM's tab up with a plain `rex` call, which would start a
 Rex server if none were running. The sweep runs pm-inbox with a `rex` shim
-first on its PATH that always adds `--autostart=false`, and posts only while
-the local Rex server answers. Each delivery is saved before the next one, so
+first on its PATH that always adds `--autostart=false` and refuses any
+`--autostart` flag passed to it, and posts only while the local Rex server
+answers. `pm_to` must be a plain session name. Each delivery is saved before the next one, so
 an interrupted run never re-sends what already went out.
 
 The report lists every open row with what was checked. A real run writes it
 to `~/.local/state/ask-sweep/report.md` and nowhere else; `--dry-run` prints it.
+State files are replaced or opened without following symlinks.
 
 ## Run it
 
