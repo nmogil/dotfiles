@@ -11,6 +11,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import tracemalloc
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -70,6 +71,66 @@ def log_row(at, row, folder, ok=True):
 
 
 class UnitTests(unittest.TestCase):
+    def test_prefilter_finds_literal_across_chunks_without_buffering_large_logs(self):
+        with tempfile.TemporaryDirectory() as folder:
+            logs = [Path(folder) / f"{i}.jsonl" for i in range(2)]
+            prefix = b'{"text":"'
+            with logs[0].open("wb") as fh:
+                fh.write(prefix)
+                fh.write(b"x" * (1024 * 1024 - len(prefix) - 2))
+                fh.write(b'Dr0BOUNDARY"}\n')
+                fh.write(b'{"text":"' + b"x" * 1000 + b'"}\n')
+            filler = b'{"text":"' + b"x" * 1000 + b'"}\n'
+            with logs[1].open("wb") as fh:
+                for _ in range(16_384):
+                    fh.write(filler)
+
+            tracemalloc.start()
+            try:
+                hits = sw.files_containing([str(p) for p in logs], {"Dr0BOUNDARY"})
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            self.assertEqual(hits, [str(logs[0])])
+            self.assertLess(peak, 8 * 1024 * 1024, f"prefilter peaked at {peak / 2**20:.1f} MiB")
+
+    def test_dm_lookup_tallies_names_without_buffering_matching_records(self):
+        with tempfile.TemporaryDirectory() as folder:
+            logs = sw.SessionLogs(config_obj(sessions_dir=Path(folder)), {})
+            first = log_info_after(NOW, "Dr0AAAAAAAAA", "D0DAN00001", "Old Name")
+            repeated = log_info_after(NOW, "Dr0AAAAAAAAA", "D0DAN00001", "Dan Example")
+            padded = repeated[:-1] + ', "padding": "' + "x" * (64 * 1024) + '"}\n'
+            with (Path(folder) / "pi.jsonl").open("w") as fh:
+                fh.write(first + "\n")
+                for _ in range(256):
+                    fh.write(padded)
+
+            tracemalloc.start()
+            try:
+                dms = logs.known_dms()
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            self.assertEqual(dms, {"D0DAN00001": "Dan Example"})
+            self.assertLess(peak, 8 * 1024 * 1024, f"DM lookup peaked at {peak / 2**20:.1f} MiB")
+
+    def test_oversized_session_record_is_not_evidence_but_next_record_is(self):
+        with tempfile.TemporaryDirectory() as folder:
+            logs = sw.SessionLogs(config_obj(sessions_dir=Path(folder)), {})
+            oversized, normal = "Dr0AAAAAAAAA", "Dr0BBBBBBBBB"
+            large_record = log_info_after(NOW, oversized, "D0DAN00001", "Dan Example")
+            next_record = log_info_after(NOW, normal, "D0KIMX0001", "Kim Example")
+            with (Path(folder) / "pi.jsonl").open("w") as fh:
+                fh.write(large_record[:-1] + ', "padding": "')
+                for _ in range(9):
+                    fh.write("x" * 1024 * 1024)
+                fh.write('"}\n' + next_record)
+
+            logs.prime({}, {oversized, normal})
+            self.assertIsNone(logs.draft(oversized))
+            self.assertEqual(logs.draft(normal)["channel"], "D0KIMX0001")
+            self.assertEqual(logs.known_dms(), {"D0KIMX0001": "Kim Example"})
+
     def test_draft_destination_shapes(self):
         a = sw.draft_destination(log_info_after(NOW, "Dr0AAAAAAAAA", "D0DAN00001", "Dan Example"), "Dr0AAAAAAAAA")
         self.assertEqual((a["channel"], a["name"]), ("D0DAN00001", "Dan Example"))
@@ -129,8 +190,8 @@ class UnitTests(unittest.TestCase):
         self.assertIsNone(sw.decide(0, 1, 0, 1, [info]))
 
 
-def config_obj(repos=None):
-    return sw.Config(lanes=(), board_config=None, sessions_dir=Path("/nonexistent"), sessions_days=30, slack_cli="s",
+def config_obj(repos=None, sessions_dir=Path("/nonexistent")):
+    return sw.Config(lanes=(), board_config=None, sessions_dir=sessions_dir, sessions_days=30, slack_cli="s",
                      noah_slack_user=NOAH, gh_bin="gh", github_org="Org", github_repos=repos or {},
                      noah_github_login="noah", todoist_bin="t", tab_idle_hours=48,
                      timezone=sw.ZoneInfo("America/New_York"), timeout_s=5)

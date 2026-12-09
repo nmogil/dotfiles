@@ -42,12 +42,14 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_STATE_DIR = Path.home() / ".local/state/ask-sweep"
+MAX_SESSION_RECORD_BYTES = 4 * 1024 * 1024
 DRAFT_RE = re.compile(r"\b(Dr[0-9A-Z]{10})\b")
 THREAD_RE = re.compile(r"\b(\d{10}\.\d{6})\b")
 TODOIST_RE = re.compile(r"\btodoist\s+([0-9A-Za-z]{16})\b", re.IGNORECASE)
@@ -243,53 +245,44 @@ class SessionLogs:
         hits = files_containing(files, patterns)
         filed: dict[str, dt.datetime] = {}
         drafts: dict[str, dict[str, Any]] = {}
-        for f in filter(None, hits):
-            pending: list[tuple[str, str]] = []                # (tool call id, lane/id): a write, if it succeeded
-            ok_ids: dict[str, dt.datetime] = {}                # successful call id -> when its result came back
-            reads: dict[str, str] = {}                         # read call id -> "read:<path>"
-            cwd = session_cwd(f)                               # relative paths resolve against it
-            observed: list[tuple[str, dt.datetime]] = []       # (lane/id, time) a read showed the row
+        for f in hits:
+            pending_writes: dict[str, list[str]] = {}
+            pending_reads: dict[str, list[tuple[str, str]]] = {}
+            cwd = session_cwd(f)
             with contextlib.suppress(OSError):
-                with open(f, errors="replace") as fh:
-                    for line in fh:
-                        if "_asks.md" in line and '"toolCall"' in line:
-                            for call_id, dest, inserted in tool_call_writes(line):
-                                if dest.startswith("read:"):
-                                    reads[call_id] = dest
+                for line in session_records(f):
+                    if "_asks.md" in line and '"toolCall"' in line:
+                        for call_id, dest, inserted in tool_call_writes(line):
+                            is_read = dest.startswith("read:")
+                            path = "path:" + dest[5:] if is_read else dest
+                            for k, i in need_asks.items():
+                                lane = k.split("/", 1)[0]
+                                if not writes_lane_asks(path, (lane_dirs or {}).get(lane), cwd):
                                     continue
-                                for k, i in need_asks.items():
-                                    lane = k.split("/", 1)[0]
-                                    if has_full_row(inserted, i) and writes_lane_asks(dest, (lane_dirs or {}).get(lane), cwd):
-                                        pending.append((call_id, k))
-                        ok_id = successful_result_id(line)
-                        if ok_id:
-                            done_at = line_time(line)   # when the call finished, not when it was asked for
-                            if done_at:
-                                ok_ids[ok_id] = done_at
-                            if ok_id in reads and "| " in line:
-                                # A read of the lane's file that shows the row: it was filed by then.
-                                text = result_text(line)
-                                for k, i in need_asks.items():
-                                    lane = k.split("/", 1)[0]
-                                    if has_full_row(json.dumps(text), i) and \
-                                            writes_lane_asks("path:" + reads[ok_id][5:], (lane_dirs or {}).get(lane), cwd):
-                                        at = line_time(line)
-                                        if at:
-                                            observed.append((k, at))
-                        if need_drafts and is_draft_creation(line):
-                            for d in need_drafts:
-                                if d in line:
-                                    found = draft_destination(line, d)
-                                    at = line_time(line)
-                                    if found and at and (d not in drafts or at < parse_iso(drafts[d]["created_at"])):
-                                        drafts[d] = {**found, "created_at": at.isoformat()}
-            for call_id, k in pending:
-                at = ok_ids.get(call_id)
-                if at and (k not in filed or at < filed[k]):
-                    filed[k] = at
-            for k, at in observed:
-                if k not in filed or at < filed[k]:
-                    filed[k] = at
+                                if is_read:
+                                    pending_reads.setdefault(call_id, []).append((k, i))
+                                elif has_full_row(inserted, i):
+                                    pending_writes.setdefault(call_id, []).append(k)
+                    result = tool_result_status(line) if pending_reads or pending_writes else None
+                    if result:
+                        call_id, succeeded = result
+                        keys = pending_writes.pop(call_id, [])
+                        reads = pending_reads.pop(call_id, [])
+                        if succeeded:
+                            if reads and "| " in line:
+                                text = json.dumps(result_text(line))
+                                keys.extend(k for k, i in reads if has_full_row(text, i))
+                            if keys and (at := line_time(line)):
+                                for k in keys:
+                                    if k not in filed or at < filed[k]:
+                                        filed[k] = at
+                    if need_drafts and is_draft_creation(line):
+                        for d in need_drafts:
+                            if d in line:
+                                found = draft_destination(line, d)
+                                at = line_time(line)
+                                if found and at and (d not in drafts or at < parse_iso(drafts[d]["created_at"])):
+                                    drafts[d] = {**found, "created_at": at.isoformat()}
         for k in need_asks:
             if k in filed:
                 self.cache["filed"][k] = filed[k].isoformat()
@@ -298,21 +291,18 @@ class SessionLogs:
                 self.cache["drafts"][d] = drafts[d]
 
     def known_dms(self) -> dict[str, str]:
-        """{DM channel id: person's name} from every draft-creation result in the logs (cached)."""
+        """Cache the most frequent name per DM channel in the session logs."""
         if "dms" not in self.cache:
             dms: dict[str, str] = {}
             seen: dict[str, dict[str, int]] = {}
-            out = []
             for f in files_containing(self._files(), {"channel_info"}):
                 with contextlib.suppress(OSError):
-                    with open(f, errors="replace") as fh:
-                        out += [line for line in fh if "channel_info" in line]
-            for m in re.finditer(INFO_RE_TEXT, "".join(out)):
-                name = m.group(2).strip()
-                # Real tool results only: our own grep commands and notes also mention these ids.
-                if m.group(1).startswith("D") and re.fullmatch(r"[A-Za-z][A-Za-z .'-]{0,58}", name):
-                    seen.setdefault(m.group(1), {}).setdefault(name, 0)
-                    seen[m.group(1)][name] += 1
+                    for line in session_records(f):
+                        for m in re.finditer(INFO_RE_TEXT, line):
+                            name = m.group(2).strip()
+                            if m.group(1).startswith("D") and re.fullmatch(r"[A-Za-z][A-Za-z .'-]{0,58}", name):
+                                counts = seen.setdefault(m.group(1), {})
+                                counts[name] = counts.get(name, 0) + 1
             dms = {chan: max(names, key=names.get) for chan, names in seen.items()}
             self.cache["dms"] = dms
         return self.cache["dms"]
@@ -393,17 +383,34 @@ def files_containing(files: list[str], patterns: set[str]) -> list[str]:
     """The files that contain any of the patterns (plain substrings), in Python.
 
     No ripgrep: it isn't installed everywhere (CI runners don't have it), and
-    a missing tool must never look like "nothing found". About 3 s for 30
-    days of Pi logs; results are cached in state."""
+    a missing tool must never look like "nothing found"."""
     needles = [p.encode() for p in patterns if p]
+    if not needles:
+        return []
+    overlap = max(map(len, needles)) - 1
     out = []
     for f in files:
         with contextlib.suppress(OSError):
             with open(f, "rb") as fh:
-                data = fh.read()
-            if any(n in data for n in needles):
-                out.append(f)
+                tail = b""
+                while chunk := fh.read(1024 * 1024):
+                    data = tail + chunk
+                    if any(n in data for n in needles):
+                        out.append(f)
+                        break
+                    tail = data[-overlap:] if overlap else b""
     return out
+
+
+def session_records(path: str) -> Iterator[str]:
+    """Skip oversized JSONL records whole so partial tool output can't count as evidence."""
+    with open(path, "rb") as fh:
+        while record := fh.readline(MAX_SESSION_RECORD_BYTES + 1):
+            if len(record) <= MAX_SESSION_RECORD_BYTES:
+                yield record.decode("utf-8", errors="replace")
+                continue
+            while record and not record.endswith(b"\n"):
+                record = fh.readline(MAX_SESSION_RECORD_BYTES + 1)
 
 
 def parse_iso(s: Any) -> dt.datetime | None:
@@ -457,16 +464,16 @@ def result_text(line: str) -> str:
     return "\n".join(str(c.get("text", "")) for c in msg.get("content") or [] if isinstance(c, dict))
 
 
-def successful_result_id(line: str) -> str | None:
-    """The tool call id a successful tool result answers, or None."""
+def tool_result_status(line: str) -> tuple[str, bool] | None:
+    """The tool call id a result answers, and whether it succeeded."""
     if '"toolResult"' not in line:
         return None
     try:
         msg = json.loads(line).get("message") or {}
     except json.JSONDecodeError:
         return None
-    if msg.get("role") == "toolResult" and not msg.get("isError") and msg.get("toolCallId"):
-        return str(msg["toolCallId"])
+    if msg.get("role") == "toolResult" and msg.get("toolCallId"):
+        return str(msg["toolCallId"]), not msg.get("isError")
     return None
 
 
@@ -501,8 +508,11 @@ def writes_lane_asks(dest: str, folder: str | None, cwd: str | None = None) -> b
 def session_cwd(path: str) -> str | None:
     """The working directory a Pi session file records on its first line."""
     with contextlib.suppress(OSError, json.JSONDecodeError, UnicodeDecodeError):
-        with open(path, errors="replace") as fh:
-            head = json.loads(fh.readline())
+        with open(path, "rb") as fh:
+            record = fh.readline(MAX_SESSION_RECORD_BYTES + 1)
+        if len(record) > MAX_SESSION_RECORD_BYTES:
+            return None
+        head = json.loads(record.decode("utf-8", errors="replace"))
         cwd = head.get("cwd") if head.get("type") == "session" else None
         return cwd if isinstance(cwd, str) and os.path.isabs(cwd) else None
     return None
