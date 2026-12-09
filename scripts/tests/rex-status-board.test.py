@@ -358,7 +358,7 @@ if args[0] == "projects":
     print(json.dumps({"results": [{"id": "p1", "name": "Inbox"}, {"id": "p2", "name": "Work"}, {"id": "p3", "name": "Home"},
                                   {"id": "p4", "name": "Needs Noah"}]}))
 elif args[0] == "list":
-    print(json.dumps({"results": [{"content": "Call the bank", "labels": ["noah"], "due": {"date": "2026-12-08"}, "project_id": "p3"},
+    print(json.dumps({"results": [{"content": "Call the bank", "labels": ["noah"], "due": {"date": "2999-12-08"}, "project_id": "p3"},
                                   {"content": "Delegate: tidy notes", "labels": ["agent"], "project_id": "p1"},
                                   {"content": "Work-only task", "labels": [], "project_id": "p2", "due": {"date": "2000-01-01"}},
                                   {"content": "Decide on the gate", "labels": ["agent"], "project_id": "p4"},
@@ -480,7 +480,7 @@ class RunTests(unittest.TestCase):
         self.assertRegex(main, r"\| mac \| personal › site \| Working \|")
         self.assertIn("claude-opus-5-5 · high · 74%", main)
         self.assertIn("### Home (2)", main)
-        self.assertIn("- Call the bank · due 2026-12-08 · `noah`", main)
+        self.assertIn("- Call the bank · due 2999-12-08 · `noah`", main)
         self.assertIn("### Inbox (2)", main)
         self.assertNotIn("Work-only task", main)                  # excluded project
         self.assertNotIn("acct", main)
