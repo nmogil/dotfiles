@@ -82,6 +82,20 @@ class PiConfigTest(unittest.TestCase):
         self.assertEqual(settings["notices"], {"cacheMisses": True, "compactionCosts": True})
         self.assertEqual(settings["modelThinkingLevels"], {"anthropic/claude-haiku-5-5": "low"})
 
+    def test_notices_and_thinking_levels_reject_anything_but_known_values(self):
+        bad = (
+            {"notices": {"cacheMisses": True, "note": "opaque-value"}},
+            {"notices": {"cacheMisses": "yes"}},
+            {"modelThinkingLevels": {"ssh://host/model": "low"}},
+            {"modelThinkingLevels": {"anthropic/claude-haiku-5-5": "turbo"}},
+            {"theme": "HTTPS://EXAMPLE.COM/theme"},
+        )
+        for extra in bad:
+            self.put(self.mac, ".pi/agent/settings.json", json.dumps({"packages": [], **extra}))
+            result = self.run_cli("capture", apply=True, expected=2)
+            self.assertNotIn("opaque-value", result.stdout + result.stderr)
+            self.assertFalse(self.bundle.exists(), extra)
+
     def test_apply_preserves_machine_state_backs_up_and_is_idempotent(self):
         self.run_cli("capture", apply=True)
         self.put(self.vps, ".pi/agent/auth.json", "remote-credentials")
