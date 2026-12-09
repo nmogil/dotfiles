@@ -75,19 +75,29 @@ class PiConfigTest(unittest.TestCase):
         self.put(self.mac, ".pi/agent/settings.json", json.dumps({
             "theme": "catppuccin-macchiato", "packages": [],
             "notices": {"cacheMisses": True, "compactionCosts": True},
-            "modelThinkingLevels": {"anthropic/claude-haiku-5-5": "low"},
+            "enabledModels": ["anthropic/claude-haiku-5-5", "openrouter/anthropic/claude-haiku-5-5",
+                              "amazon-bedrock/us.anthropic.claude-haiku-5-5-v1:0"],
+            "modelThinkingLevels": {"anthropic/claude-haiku-5-5": "low",
+                                    "openrouter/anthropic/claude-haiku-5-5": "low",
+                                    "amazon-bedrock/us.anthropic.claude-haiku-5-5-v1:0": "minimal"},
         }))
         self.run_cli("capture", apply=True)
         settings = json.loads((self.bundle / "files/.pi/agent/settings.json").read_text())
         self.assertEqual(settings["notices"], {"cacheMisses": True, "compactionCosts": True})
-        self.assertEqual(settings["modelThinkingLevels"], {"anthropic/claude-haiku-5-5": "low"})
+        self.assertEqual(settings["modelThinkingLevels"]["amazon-bedrock/us.anthropic.claude-haiku-5-5-v1:0"], "minimal")
 
     def test_notices_and_thinking_levels_reject_anything_but_known_values(self):
         bad = (
             {"notices": {"cacheMisses": True, "note": "opaque-value"}},
             {"notices": {"cacheMisses": "yes"}},
-            {"modelThinkingLevels": {"ssh://host/model": "low"}},
-            {"modelThinkingLevels": {"anthropic/claude-haiku-5-5": "turbo"}},
+            {"notices": None},
+            {"notices": []},
+            {"enabledModels": ["a/m"], "modelThinkingLevels": {"ssh://host/model": "low"}},
+            {"enabledModels": ["a/m"], "modelThinkingLevels": {"a/opaque-passphrase": "low"}},
+            {"modelThinkingLevels": {"a/m": "low"}},
+            {"enabledModels": ["a/m"], "modelThinkingLevels": {"a/m": "turbo"}},
+            {"enabledModels": ["a/m"], "modelThinkingLevels": {"a/m": ["low"]}},
+            {"enabledModels": ["a/m"], "modelThinkingLevels": None},
             {"theme": "HTTPS://EXAMPLE.COM/theme"},
         )
         for extra in bad:

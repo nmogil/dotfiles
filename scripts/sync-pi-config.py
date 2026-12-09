@@ -94,8 +94,8 @@ def preferences(value: dict, minimums: bool = True) -> dict:
     for item in packages:
         if minimums and item not in FLOATING_PACKAGES:
             require_package_minimum(*item.removeprefix("npm:").rsplit("@", 1))
-    validate_notices(result.get("notices"))
-    validate_model_thinking_levels(result.get("modelThinkingLevels"))
+    validate_notices(result)
+    validate_model_thinking_levels(result)
     encoded = json.dumps(result).lower()
     if "https://" in encoded or "http://" in encoded:
         raise ValueError("portable settings contain a URL; review machine-local configuration")
@@ -104,25 +104,27 @@ def preferences(value: dict, minimums: bool = True) -> dict:
 
 NOTICE_FIELDS = {"cacheMisses", "cacheWarming", "compactionCosts", "reasoningDrops"}
 THINKING_LEVELS = {"off", "minimal", "low", "medium", "high", "xhigh", "max"}
-MODEL_KEY = re.compile(r"[a-z0-9][a-z0-9-]*/[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
-def validate_notices(value) -> None:
+def validate_notices(result: dict) -> None:
     """Only Pi's known notice switches, as booleans: nothing else can ride along in this object."""
-    if value is None:
+    if "notices" not in result:
         return
+    value = result["notices"]
     if not isinstance(value, dict) or any(k not in NOTICE_FIELDS or not isinstance(v, bool) for k, v in value.items()):
         raise ValueError("portable notices must map known notice names to true/false")
 
 
-def validate_model_thinking_levels(value) -> None:
-    """provider/modelId keys and thinking-level values only (no URLs, hosts or free text)."""
-    if value is None:
+def validate_model_thinking_levels(result: dict) -> None:
+    """Keys must be exact entries of the reviewed enabledModels list; values thinking levels."""
+    if "modelThinkingLevels" not in result:
         return
+    value, enabled = result["modelThinkingLevels"], result.get("enabledModels")
+    reviewed = {m for m in enabled if isinstance(m, str)} if isinstance(enabled, list) else set()
     if not isinstance(value, dict) or any(
-        not isinstance(k, str) or not MODEL_KEY.fullmatch(k) or v not in THINKING_LEVELS for k, v in value.items()
+        k not in reviewed or not isinstance(v, str) or v not in THINKING_LEVELS for k, v in value.items()
     ):
-        raise ValueError("portable modelThinkingLevels must map provider/modelId to a thinking level")
+        raise ValueError("portable modelThinkingLevels must map models listed in enabledModels to a thinking level")
 
 
 def require_package_minimum(name: str, version: str) -> None:
