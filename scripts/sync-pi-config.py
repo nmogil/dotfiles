@@ -61,6 +61,7 @@ PREFERENCES = {
     "fullscreenExitOutput", "fullscreenScrollbar", "fullscreenCopyOnSelect",
     "fullscreenWheelScrollLines", "showCacheMissNotices", "enableSkillCommands",
     "enableInstallTelemetry", "enableAnalytics", "retry", "transport", "markdown",
+    "notices", "modelThinkingLevels",
 }
 SECRET = re.compile(
     rb"sk-ant-[A-Za-z0-9_-]{20,}|sk-proj-[A-Za-z0-9_-]{20,}|"

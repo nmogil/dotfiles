@@ -71,6 +71,17 @@ class PiConfigTest(unittest.TestCase):
         settings = json.loads((self.bundle / "files/.pi/agent/settings.json").read_text())
         self.assertNotIn("lastChangelogVersion", settings)
 
+    def test_capture_keeps_notices_and_per_model_thinking_levels(self):
+        self.put(self.mac, ".pi/agent/settings.json", json.dumps({
+            "theme": "catppuccin-macchiato", "packages": [],
+            "notices": {"cacheMisses": True, "compactionCosts": True},
+            "modelThinkingLevels": {"anthropic/claude-haiku-5-5": "low"},
+        }))
+        self.run_cli("capture", apply=True)
+        settings = json.loads((self.bundle / "files/.pi/agent/settings.json").read_text())
+        self.assertEqual(settings["notices"], {"cacheMisses": True, "compactionCosts": True})
+        self.assertEqual(settings["modelThinkingLevels"], {"anthropic/claude-haiku-5-5": "low"})
+
     def test_apply_preserves_machine_state_backs_up_and_is_idempotent(self):
         self.run_cli("capture", apply=True)
         self.put(self.vps, ".pi/agent/auth.json", "remote-credentials")
