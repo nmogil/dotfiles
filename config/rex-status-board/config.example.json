@@ -15,10 +15,7 @@
         "~/.local/state/streams"
       ],
       "todoist": {
-        "projects": [
-          "Needs Noah"
-        ],
-        "due_today_or_overdue": true,
+        "label": "needs-noah",
         "exclude_projects": [
           "Other work"
         ]
