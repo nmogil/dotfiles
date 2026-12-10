@@ -1,0 +1,15 @@
+{
+  "_comment": "Copy to ~/.config/ask-sweep/config.json and edit. Local only: paths, Slack user id and org names stay out of git. See docs/ask-sweep.md.",
+  "lanes": [
+    {"name": "lane-a", "asks": "~/vault/Streams/lane-a/_asks.md", "pm_inbox": "~/.local/state/streams/lane-a/bin/pm-inbox"},
+    {"name": "lane-b", "asks": "~/vault/Streams/lane-b/_asks.md", "pm_inbox": null}
+  ],
+  "board_config": "~/.config/rex-status-board/config.json",
+  "sessions_dir": "~/.pi/agent/sessions",
+  "sessions_days": 30,
+  "slack": {"cli": "slack-user-cli", "noah_user": "U00000000"},
+  "github": {"org": "example-org", "noah_login": "example", "repos": {"otherrepo": "partner-org/otherrepo"}},
+  "todoist_bin": "todoist",
+  "tab_idle_hours": 48,
+  "timezone": "America/New_York"
+}

@@ -52,7 +52,7 @@ title: asks
 
 | id | ask | from | default if no answer | deadline | status |
 |---|---|---|---|---|---|
-| P-001 | Approve the gate | lane-a › Task A | Stay on test | Tue Dec 8 5 PM | open |
+| P-001 | Approve the gate | lane-a › Task A | Stay on test | 2999-12-08 5 PM | open |
 | P-002 | Rotate the key \\| now | lane PM | Old key stays | 3 days after merge | waiting on a vendor |
 | P-003 | Old one | lane-a › PM | — | 2026-01-01 | open (overdue) |
 
@@ -147,8 +147,6 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(t.model, "claude-opus-5-5")
         self.assertEqual(t.effort, "high")
         self.assertAlmostEqual(t.context_pct, 74.2)
-        self.assertTrue(t.asks_noah)
-        self.assertEqual(t.ask_text, "Want me to merge it once CI is green?")
         self.assertEqual(t.last_line, "Want me to merge it once CI is green?")
         # The footer (tokens, cwd) changing must not count as activity.
         t2 = rsb.Tab(machine="h", session="s", session_id="x", tab="t", window_id="w", block_id="b", program="pi")
@@ -159,11 +157,9 @@ class ParseTests(unittest.TestCase):
         t = rsb.Tab(machine="h", session="s", session_id="x", tab="t", window_id="w", block_id="b", program="pi")
         rsb.read_screen(t, PI_WORKING)
         self.assertIsNone(t.last_line)          # a tool box below the text: mid-turn, no message yet
-        self.assertFalse(t.asks_noah)
         sh = rsb.Tab(machine="h", session="s", session_id="x", tab="t", window_id="w", block_id="b", program="zsh")
         rsb.read_screen(sh, "root@host | 20:33:34 > ls?\n")
         self.assertIsNone(sh.last_line)
-        self.assertFalse(sh.asks_noah)
 
     def test_whole_last_message_is_read(self):
         """The ask can sit in any paragraph of the last message, not only the last line."""
@@ -177,23 +173,8 @@ class ParseTests(unittest.TestCase):
                   + PI_SCREEN[PI_SCREEN.index(" ───"):])
         t = rsb.Tab(machine="h", session="s", session_id="x", tab="t", window_id="w", block_id="b", program="pi")
         rsb.read_screen(t, screen)
-        self.assertTrue(t.asks_noah)
-        self.assertTrue(t.ask_text.startswith("Before Thu Dec 10, 7:00 AM PT you need to: 1. Run cd worker"), t.ask_text)
+        self.assertIn("you need to: 1. Run cd worker", t.message)
         self.assertEqual(t.last_line, "I didn't deploy, merge or touch secrets.")   # startup warning dropped
-
-    def test_find_ask(self):
-        for msg, want in [
-            ("Reply done and tell me whether the setting was already on.", "Reply done"),
-            ("Checked it.\n\nLet me know once Noah restores my access on the team.", "Let me know once"),
-            ("Tell me once the Mac has restarted. I'll check which panes came back.", "Tell me once"),
-            ("Open question for Noah: should the inbox go on the other PMs too (team B)? Until then, no.", "Open question"),
-            ("All four PRs merged and deployed. Nothing else is open.", None),
-        ]:
-            got = rsb.find_ask(msg)
-            if want is None:
-                self.assertIsNone(got, msg)
-            else:
-                self.assertTrue(got and got.startswith(want), (msg, got))
 
 
 def cfg_for(stall_hours=2.0):
@@ -227,13 +208,19 @@ class ClassifyTests(unittest.TestCase):
 
     def test_waiting(self):
         self.assertEqual(self.classify(tab(rex_state="blocked", rex_kind="question")).state, rsb.STATE_WAITING)
+        for kind in ("permission", "auth"):
+            self.assertEqual(self.classify(tab(rex_state="blocked", rex_kind=kind)).state, rsb.STATE_WAITING)
+        t = self.classify(tab(rex_state="blocked", rex_kind=None, last_activity=NOW))   # no prompt kind: not proof
+        self.assertEqual((t.state, t.note), (rsb.STATE_IDLE, "Rex: blocked, no prompt kind given"))
         self.assertEqual(self.classify(tab(), asks=[self.ask("lane-a › Task A")]).state, rsb.STATE_WAITING)
         self.assertEqual(self.classify(tab(), asks=[self.ask("lane-a › Task A", "answered")]).state, rsb.STATE_IDLE)
-        self.assertEqual(self.classify(tab(tab="59 drop anon"), markers=[self.marker("59", "WAITING")]).state, rsb.STATE_WAITING)
-        t = self.classify(tab(asks_noah=True, ask_text="Merge it?", last_line="Merge it?"))
-        self.assertEqual((t.state, t.note), (rsb.STATE_WAITING, "Merge it?"))
+        # Only an open ask or a real Rex prompt: a WAITING marker or a question on screen is not Waiting.
+        t = self.classify(tab(tab="59 drop anon", last_activity=NOW), markers=[self.marker("59", "WAITING")])
+        self.assertEqual((t.state, t.note), (rsb.STATE_IDLE, "59.WAITING: 59 WAITING reason"))
+        t = self.classify(tab(last_line="Want me to merge it?", last_activity=NOW))
+        self.assertEqual((t.state, t.note), (rsb.STATE_IDLE, "Want me to merge it?"))
         # A question on screen while the agent is still working is not a wait.
-        self.assertEqual(self.classify(tab(rex_state="working", asks_noah=True, last_activity=NOW)).state, rsb.STATE_WORKING)
+        self.assertEqual(self.classify(tab(rex_state="working", last_activity=NOW)).state, rsb.STATE_WORKING)
 
     def test_ask_machine_prefix(self):
         mac_ask = self.ask("mac:lane-a › Task A")
@@ -258,6 +245,17 @@ class ClassifyTests(unittest.TestCase):
         fresh = {"62h": NOW.timestamp()}
         self.assertEqual(self.classify(tab(tab="62h watch", last_activity=old), open_tasks={"62h"}, task_mtime=fresh).state,
                          rsb.STATE_IDLE)
+
+    def test_stale(self):
+        old = NOW - dt.timedelta(hours=49)
+        self.assertEqual(self.classify(tab(last_activity=old)).state, rsb.STATE_STALE)
+        self.assertEqual(self.classify(tab(last_activity=NOW - dt.timedelta(hours=47))).state, rsb.STATE_IDLE)
+        # No activity ever seen: stale once the board has known the tab 48h.
+        self.assertEqual(self.classify(tab(last_activity=None, first_seen=old)).state, rsb.STATE_STALE)
+        self.assertEqual(self.classify(tab(last_activity=None, first_seen=NOW)).state, rsb.STATE_IDLE)
+        self.assertEqual(self.classify(tab(rex_state="blocked", last_activity=old)).state, rsb.STATE_IDLE)
+        # Only idle tabs go stale: an open ask keeps it Waiting however old.
+        self.assertEqual(self.classify(tab(last_activity=old), asks=[self.ask("lane-a › Task A")]).state, rsb.STATE_WAITING)
 
     def test_handoff_flag(self):
         t = self.classify(tab(context_pct=71.0))
@@ -528,6 +526,19 @@ class RunTests(unittest.TestCase):
         self.assertRegex(p.read_text(), r"lane-a › Task A \| \*\*Blocked\*\*")
         runs = [l for l in (self.state / "board.log").read_text().splitlines() if " run " in l]
         self.assertIn("changed=[main]", runs[-1])
+
+    def test_stale_tabs_get_their_own_section(self):
+        self.scenario["servers"]["local"]["sessions"][0]["windows"].append({"id": "win-old", "label": "old idea", "blocks": ["b-old"]})
+        self.scenario["servers"]["local"]["blocks"]["b-old"] = {
+            "records": [rec("done", NOW - dt.timedelta(hours=60))], "screen": PI_SCREEN, "host_id": "aaaa-1111"}
+        self.write_scenario()
+        self.assertEqual(self.run_board().returncode, 0)
+        main = (self.vault / "_board.md").read_text()
+        tabs_section = main.split("## Tabs")[1].split("## Stale")[0]
+        self.assertNotIn("old idea", tabs_section)
+        self.assertIn("## Stale: idle for 48h or more (1)", main)
+        self.assertRegex(main, r"\| hermes \| lane-a › old idea \| \w+ \d+ \d+:\d\d [AP]M \|")
+        self.assertIn("· 1 Stale", main)
 
     def test_asks_out_of_format_are_flagged(self):
         r = self.run_board()

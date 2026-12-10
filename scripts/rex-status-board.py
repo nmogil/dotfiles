@@ -14,14 +14,15 @@ only in that local file.
 States (one per tab):
   Blocked          Rex reports `error`, an open <id>.BLOCKED marker names the
                    tab, or the tab's last message starts with "BLOCKED".
-  Waiting on Noah  Rex reports `blocked` (a question, permission or sign-in),
-                   an open ask in a lane _asks.md is from this tab, an open
-                   <id>.WAITING marker names it, or its last message ends on a
-                   question.
+  Waiting on Noah  Rex reports `blocked` (a real prompt: a question, permission
+                   or sign-in), or an open row in a lane _asks.md is from this
+                   tab. Nothing else: the tab's text is not read for asks.
   Working          Rex reports `working`, or subagents report working.
   Stalled          Working, or holding an open task, with no change for
                    `stall_hours` (default 2).
   Idle             Anything else.
+  Stale            Idle with no activity for `stale_hours` (default 48): listed
+                   apart from the main table.
   Handoff due is a flag on top of the state: context above
   `handoff_context_pct` (default 70).
 
@@ -72,15 +73,17 @@ MARKER_READ_BYTES = 4096
 STATE_VERSION = 2   # bump when the screen hash changes, so old hashes aren't read as changes
 
 STATE_BLOCKED = "Blocked"
+PROMPT_KINDS = {"question": "a question", "permission": "a permission prompt", "auth": "a sign-in"}
 STATE_WAITING = "Waiting on Noah"
 STATE_WORKING = "Working"
 STATE_STALLED = "Stalled"
 STATE_SCHEDULED = "Scheduled"
 STATE_IDLE = "Idle"
+STATE_STALE = "Stale"
 STATE_OFFLINE = "offline"
 STATE_UNREAD = "not read"
 STATE_ORDER = {STATE_BLOCKED: 0, STATE_WAITING: 1, STATE_STALLED: 2, STATE_WORKING: 3, STATE_SCHEDULED: 4,
-               STATE_UNREAD: 5, STATE_IDLE: 6}
+               STATE_UNREAD: 5, STATE_IDLE: 6, STATE_STALE: 7}
 
 ASK_STATUSES = ("open", "answered", "defaulted", "dropped")
 TASK_ID_RE = re.compile(r"^([0-9]{1,3}[a-z]?)\b", re.IGNORECASE)
@@ -142,6 +145,7 @@ class Config:
     timeout_s: float
     host_budget_s: float
     retry_sleep_s: float = 2.0
+    stale_hours: float = 48.0
 
 
 def _expand(p: str) -> Path:
@@ -268,6 +272,7 @@ def load_config(path: Path) -> Config:
         boards=boards,
         timezone=tz,
         stall_hours=float(raw.get("stall_hours", 2)),
+        stale_hours=float(raw.get("stale_hours", 48)),
         handoff_context_pct=float(raw.get("handoff_context_pct", 70)),
         rex_bin=str(raw.get("rex_bin", "rex")),
         todoist_bin=str(raw.get("todoist_bin", "todoist")),
@@ -370,8 +375,6 @@ class Tab:
     context_pct: float | None = None
     last_line: str | None = None   # the message's last paragraph
     message: str | None = None     # the whole last message, as far as it is on screen
-    asks_noah: bool = False        # the message asks the reader a question or for something
-    ask_text: str | None = None    # from the sentence that asks
     says_blocked: bool = False
     screen_hash: str | None = None
     screen_error: str | None = None
@@ -380,6 +383,7 @@ class Tab:
     handoff_due: bool = False
     note: str = ""
     last_activity: dt.datetime | None = None
+    first_seen: dt.datetime | None = None   # when this board first saw the tab
 
     @property
     def key(self) -> str:
@@ -597,9 +601,6 @@ def read_screen(t: Tab, screen: str) -> None:
     paragraphs = [p for p in message.split("\n\n") if p.strip()]
     t.last_line = " ".join(paragraphs[-1].split()) if paragraphs else None
     t.says_blocked = bool(re.match(r"^\W*BLOCKED\b", message))
-    ask = find_ask(message)
-    if ask:
-        t.asks_noah, t.ask_text = True, ask
 
 
 def last_message(body: list[str]) -> str:
@@ -635,34 +636,6 @@ def last_message(body: list[str]) -> str:
     text = re.sub(r"\n{3,}", "\n\n", text)
     # Pi wraps long lines; join wrapped lines within a paragraph.
     return "\n\n".join(" ".join(p.split()) for p in text.split("\n\n") if p.strip())
-
-
-# A request to the person reading, anywhere in the last message.
-ASK_RE = re.compile(
-    r"\b(?:let me know|tell me|reply\b|you(?:'ll| will)? need to|you have to|you should|please\b|"
-    r"can you|could you|would you|do you want|want me to|should i\b|shall i\b|your call|up to you|over to you|"
-    r"decisions? for (?:you|noah)|questions? for (?:you|noah)|open question|waiting (?:on|for) (?:you|noah)|"
-    r"needs? (?:you|noah|your)\b|noah (?:needs|should|must|has) to|"
-    r"when you(?:'ve| have)? (?:done|finished|restarted|confirmed|approved)|i'?ll wait for (?:you|your))",
-    re.IGNORECASE)
-QUESTION_RE = re.compile(r"\?(?=[\s)\]\"'”*_`]|$)")
-
-
-def find_ask(message: str) -> str | None:
-    """The sentence where the message asks the reader something, or None.
-
-    A question mark ending a sentence, or a request ("tell me", "you need to",
-    "let me know once", "Open question for Noah", "Want me to") counts. Asks
-    usually close a message, so the last one is returned, from the start of
-    its sentence, for the note."""
-    hits = [m.start() for rx in (ASK_RE, QUESTION_RE) for m in rx.finditer(message)]
-    if not hits:
-        return None
-    pos = max(hits)
-    # Back up to the start of that sentence or paragraph.
-    start = max(message.rfind("\n\n", 0, pos) + 2 if "\n\n" in message[:pos] else 0,
-                max((m.end() for m in re.finditer(r"[.!?]\s+(?=[A-Z0-9])", message[:pos])), default=0))
-    return " ".join(message[start:].split())
 
 
 # ---------------------------------------------------------------------------
@@ -956,7 +929,7 @@ def classify(t: Tab, cfg: Config, now: dt.datetime, asks: list[Ask], markers: li
     working = t.rex_state == "working" or t.children_working > 0
 
     blocked_marker = next((m for m in my_markers if m.kind == "BLOCKED"), None)
-    waiting_marker = next((m for m in my_markers if m.kind == "WAITING"), None)
+    waiting_marker = next((m for m in my_markers if m.kind == "WAITING"), None)   # a note only, not Waiting
     scheduled_marker = next((m for m in my_markers if m.kind == "SCHEDULED"), None)
     my_timers = (timers or {}).get(tid or "", [])
     if t.rex_state == "error":
@@ -965,16 +938,12 @@ def classify(t: Tab, cfg: Config, now: dt.datetime, asks: list[Ask], markers: li
         t.state, t.note = STATE_BLOCKED, f"{blocked_marker.path.name}: {blocked_marker.first_line}"
     elif t.says_blocked and not working:
         t.state, t.note = STATE_BLOCKED, t.last_line or "BLOCKED"
-    elif t.rex_state == "blocked":
-        kind = {"question": "a question", "permission": "a permission prompt", "auth": "a sign-in"}.get(t.rex_kind or "", "input")
-        t.state, t.note = STATE_WAITING, f"Rex: waiting on {kind}"
+    elif t.rex_state == "blocked" and t.rex_kind in PROMPT_KINDS:
+        # A real prompt: Rex says what kind. A bare "blocked" with no kind isn't proof of one.
+        t.state, t.note = STATE_WAITING, f"Rex: waiting on {PROMPT_KINDS[t.rex_kind]}"
     elif my_asks:
         a = my_asks[0]
         t.state, t.note = STATE_WAITING, f"ask {a.id}: {a.ask}"
-    elif waiting_marker:
-        t.state, t.note = STATE_WAITING, f"{waiting_marker.path.name}: {waiting_marker.first_line}"
-    elif t.asks_noah and not working:
-        t.state, t.note = STATE_WAITING, t.ask_text or t.last_line or ""
     elif working and not stale:
         t.state = STATE_WORKING
         t.note = f"{t.children_working} subagent(s) working" if t.children_working and t.rex_state != "working" else (t.last_line or "")
@@ -989,7 +958,13 @@ def classify(t: Tab, cfg: Config, now: dt.datetime, asks: list[Ask], markers: li
     elif tid in open_tasks and stale:
         t.state, t.note = STATE_STALLED, f"task {tid} open, no change for {fmt_duration(idle_for)}"
     else:
-        t.state, t.note = STATE_IDLE, t.last_line or ""
+        t.state = STATE_IDLE
+        t.note = (f"{waiting_marker.path.name}: {waiting_marker.first_line}" if waiting_marker
+                  else "Rex: blocked, no prompt kind given" if t.rex_state == "blocked" else (t.last_line or ""))
+        quiet_since = t.last_activity or t.first_seen
+        if (quiet_since is not None and now - quiet_since >= dt.timedelta(hours=cfg.stale_hours)
+                and t.rex_state != "blocked"):   # a bare "blocked" may still be a prompt: keep it in view
+            t.state = STATE_STALE
 
 
 def fmt_duration(d: dt.timedelta | None) -> str:
@@ -1019,7 +994,9 @@ def update_activity(tabs: list[Tab], prev: dict[str, Any], now: dt.datetime) -> 
             changed_at = now if p.get("screen_hash") else t.status_at
         candidates = [x for x in (t.status_at, changed_at) if x]
         t.last_activity = max(candidates) if candidates else None
+        t.first_seen = parse_time(p.get("first_seen")) or now
         seen[t.key] = {
+            "first_seen": t.first_seen.isoformat(),
             "screen_hash": t.screen_hash or p.get("screen_hash"),
             "screen_changed_at": changed_at.isoformat() if changed_at else None,
             "last_seen": now.isoformat(),
@@ -1185,7 +1162,7 @@ def render_main(cfg: Config, board: BoardConfig, results: list[HostResult], asks
     handoffs = sum(1 for t in tabs if t.handoff_due)
     out.append(checked_line(now, tz, machine_summary(results)))
     summary = [f"{counts.get(s, 0)} {s}" for s in (STATE_WAITING, STATE_BLOCKED, STATE_STALLED, STATE_WORKING,
-                                                   STATE_SCHEDULED, STATE_IDLE)]
+                                                   STATE_SCHEDULED, STATE_IDLE, STATE_STALE)]
     out.append(f"{' · '.join(summary)} · {handoffs} Handoff due")
     out += list(board.see_also)
     out.append("")
@@ -1222,10 +1199,23 @@ def render_main(cfg: Config, board: BoardConfig, results: list[HostResult], asks
     out.append("| Machine | Session › Tab | State | Note | Agent · context | Last activity (ET) |")
     out.append("|---|---|---|---|---|---|")
     out += host_problem_rows(results, 6)
-    for t in sorted(tabs, key=lambda t: (STATE_ORDER.get(t.state, 9), t.machine, t.session, t.tab, t.pane_index)):
+    live = [t for t in tabs if t.state != STATE_STALE]
+    stale = [t for t in tabs if t.state == STATE_STALE]
+    for t in sorted(live, key=lambda t: (STATE_ORDER.get(t.state, 9), t.machine, t.session, t.tab, t.pane_index)):
         note = t.note or (f"screen unreadable: {t.screen_error}" if t.screen_error else "")
         out.append(f"| {cell(t.machine)} | {cell(t.where, 80)} | {state_cell(t)} | {cell(note)} | {cell(agent_cell(t))} | {fmt_et(t.last_activity, tz)} |")
     out.append("")
+    if stale:
+        out.append(f"## Stale: idle for {cfg.stale_hours:g}h or more ({len(stale)})")
+        out.append("")
+        out.append("Candidates to close. The board never closes tabs.")
+        out.append("")
+        out.append("| Machine | Session › Tab | Last activity (ET) | Agent · context | Note |")
+        out.append("|---|---|---|---|---|")
+        for t in sorted(stale, key=lambda t: (t.last_activity or t.first_seen or now, t.machine, t.where)):
+            when = fmt_et(t.last_activity, tz) if t.last_activity else f"none seen since {fmt_et(t.first_seen, tz)}"
+            out.append(f"| {cell(t.machine)} | {cell(t.where, 80)} | {when} | {cell(agent_cell(t))} | {cell(t.note, 100)} |")
+        out.append("")
 
     if todoist is not None:
         out.append("## Todoist inbox (Noah)")
@@ -1266,11 +1256,11 @@ def legend(cfg: Config) -> list[str]:
         "## How states are read",
         "",
         "- **Blocked**: Rex reports an error, an open `<task>.BLOCKED` marker matches the tab, or its last message starts with BLOCKED.",
-        "- **Waiting on Noah**: Rex shows a question, permission or sign-in prompt, an open ask in a lane `_asks.md` is from this tab, an open `<task>.WAITING` marker matches it, or its whole last message (as far as it is on screen) asks a question or asks you to do something (\"tell me\", \"let me know once\", \"you need to\", \"open question for Noah\", \"want me to\"…).",
+        "- **Waiting on Noah**: only an open row in a lane `_asks.md` whose `from` is this tab, or a real Rex prompt (Rex reports the tab blocked on a question, permission or sign-in). The tab's text is not read for asks.",
         "- **Working**: Rex reports working, or subagents are working.",
         "- **Scheduled**: an armed systemd timer on this machine has the tab's task id in its name (`lane-12h-….timer`), or an open `<task>.SCHEDULED` marker matches it. Wins over Stalled.",
         f"- **Stalled**: working, or holding an open task (`<task>-…-TASK.md` with no `<task>.DONE`), with no change for {cfg.stall_hours:g} hours, and nothing scheduled.",
-        f"- **Idle**: anything else. **Handoff due**: context above {cfg.handoff_context_pct:g}%.",
+        f"- **Idle**: anything else. **Stale**: idle with no activity for {cfg.stale_hours:g} hours; listed in its own section. **Handoff due**: context above {cfg.handoff_context_pct:g}%.",
         "- Last activity is the latest of Rex's last status change, the last screen change this board saw, and the task's files. Generated every 15 minutes by `rex-status-board` (no model calls); edits here are overwritten.",
         "",
     ]

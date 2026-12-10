@@ -43,6 +43,7 @@ and dispatches to them.
 | Pi questions shown as blocked in Rex (package minimums, live check) | `PACKAGE_MINIMUMS` in `scripts/sync-pi-config.py` + `scripts/rex-status-smoke.py` (`./dot rex status-smoke`; see `docs/pi-rex-status.md`) |
 | rexboard (agent attention board) | `Brewfile` (Mac) + `config/rexboard/release.pins` + `scripts/setup-rexboard.sh` (Linux: pinned, checksum-verified; see `docs/rexboard.md`) |
 | Status board of every Rex tab, every 15 min (Markdown, no model calls) | `scripts/rex-status-board.py` + `templates/rex-status-board/` + `scripts/setup-rex-status-board.sh` (`./dot board`; local config `~/.config/rex-status-board/config.json` from `config/rex-status-board/config.example.json`; see `docs/rex-status-board.md`) |
+| Ask sweep: open `_asks.md` rows vs. their done-signals, told to the lane PM (no model calls) | `scripts/ask-sweep.py` + `templates/ask-sweep/` + `scripts/setup-ask-sweep.sh` (`./dot ask-sweep`; local config from `config/ask-sweep/config.example.json`; see `docs/ask-sweep.md`) |
 | Leaf's Pi review tools + skills (interactive Rex/tmux/Herdr TUI only) | `templates/leaf/leaf-review-tools.ts` + `scripts/setup-leaf-pi.sh` (`./dot leaf pi`; opt-in; skills from the pinned `leaf agent skill`; see `docs/leaf.md` "Pi") |
 | Leaf (document/diff reader + Rex palette plugin) | `config/leaf/release.pins` + `scripts/setup-leaf.sh` (Mac + Linux: pinned, checksum-verified, not Homebrew; Linux default-PATH link; see `docs/leaf.md`) |
 | Rex server upgrades (restart only when no agent is busy; lists resume commands) | `scripts/rex-safe-upgrade.py` + `templates/pi-rex/` + `scripts/setup-rex-safe-upgrade.sh` (see `docs/rex-safe-upgrade.md`) |
@@ -91,7 +92,7 @@ Package manifests under `packages/` are documentation + input for
 bash -n dot scripts/doctor.sh scripts/setup-herdr-config.sh scripts/setup-hermes-config.sh \
   scripts/setup-pi-agent.sh \
   scripts/setup-pi-profiles.sh scripts/setup-pi-subagents.sh scripts/setup-claude-memory-hooks.sh \
-  scripts/setup-rex-safe-upgrade.sh scripts/setup-rex-config.sh scripts/setup-rexboard.sh scripts/setup-rex-status-board.sh scripts/setup-leaf.sh \
+  scripts/setup-rex-safe-upgrade.sh scripts/setup-rex-config.sh scripts/setup-rexboard.sh scripts/setup-rex-status-board.sh scripts/setup-ask-sweep.sh scripts/setup-leaf.sh \
   scripts/setup-leaf-pi.sh \
   scripts/update.sh \
   setup.sh setup-linux.sh clone-repos.sh \
@@ -107,6 +108,8 @@ python3 scripts/tests/rex-config.test.py   # Mac Rex image-paste installer + con
 bash scripts/tests/rexboard.test.sh        # rexboard installer: pins, checksums, Homebrew path
 python3 scripts/tests/rex-status-board.test.py  # status board: asks/markers/states, fake rex runs
 bash scripts/tests/rex-status-board-setup.test.sh  # ./dot board installer: temp HOME, stub systemctl
+python3 scripts/tests/ask-sweep.test.py     # ask sweep: draft lookup, verdicts, fake slack/todoist/gh/rex runs
+bash scripts/tests/ask-sweep-setup.test.sh   # ./dot ask-sweep installer
 bash scripts/tests/leaf.test.sh            # Leaf installer: pins, checksums, Linux PATH link, Mac leaf rex install
 bash scripts/tests/leaf-pi.test.sh         # ./dot leaf pi: extension + skills, upstream removal, links, backups
 node scripts/tests/leaf-pi-extension.test.mjs    # Leaf Pi tools register only in TUI inside Rex/tmux/Herdr

@@ -1,0 +1,10 @@
+[Unit]
+Description=Run ask-sweep every 20 minutes (offset from rex-status-board)
+
+[Timer]
+OnCalendar=*:05/20
+AccuracySec=30s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

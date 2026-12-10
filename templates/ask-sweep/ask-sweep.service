@@ -1,0 +1,14 @@
+[Unit]
+Description=Check open _asks.md rows against their done-signals and tell the lane PM (ask-sweep; no model calls)
+Documentation=file://%h/dotfiles/docs/ask-sweep.md
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/env python3 %h/.local/bin/ask-sweep
+Nice=10
+MemoryAccounting=yes
+MemoryHigh=192M
+MemoryMax=384M
+TasksMax=256
+TimeoutStartSec=10min
