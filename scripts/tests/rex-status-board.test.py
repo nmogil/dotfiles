@@ -353,16 +353,36 @@ args = sys.argv[1:]
 with open(os.environ["FAKE_LOG"], "a") as log:
     log.write(json.dumps({"bin": "todoist", "args": args}) + "\n")
 if args[0] == "projects":
-    print(json.dumps({"results": [{"id": "p1", "name": "Inbox"}, {"id": "p2", "name": "Work"}, {"id": "p3", "name": "Home"},
-                                  {"id": "p4", "name": "Needs Noah"}]}))
+    print(json.dumps({"results": [{"id": "p1", "name": "Inbox", "parent_id": None},
+                                  {"id": "p2", "name": "Work", "parent_id": None},
+                                  {"id": "p2sub", "name": "Work Nested", "parent_id": "p2"},
+                                  {"id": "p3", "name": "Home", "parent_id": None},
+                                  {"id": "p4", "name": "Needs Noah", "parent_id": None}]}))
 elif args[0] == "list":
-    print(json.dumps({"results": [{"content": "Call the bank", "labels": ["noah"], "due": {"date": "2999-12-08"}, "project_id": "p3"},
-                                  {"content": "Delegate: tidy notes", "labels": ["agent"], "project_id": "p1"},
-                                  {"content": "Work-only task", "labels": [], "project_id": "p2", "due": {"date": "2000-01-01"}},
-                                  {"content": "Decide on the gate", "labels": ["agent"], "project_id": "p4"},
-                                  {"content": "Pay the old bill", "labels": [], "project_id": "p1", "due": {"date": "2000-01-02T15:00:00Z"}},
-                                  {"content": "Future thing", "labels": [], "project_id": "p3", "due": {"date": "2999-01-01"}}],
-                      "next_cursor": None}))
+    if "--label" in args:
+        lbl = args[args.index("--label") + 1]
+        if lbl == "empty-label":
+            print(json.dumps({"results": [], "next_cursor": None}))
+        else:
+            # Deliberately include excluded project, nested excluded sub-project, unknown project_id,
+            # and an unlabeled overdue task to verify client-side fail-closed filtering.
+            print(json.dumps({"results": [
+                {"content": "Work secret ask", "labels": [lbl], "project_id": "p2", "added_at": "2026-12-01T12:00:00Z", "due": {"date": "2026-12-10"}},
+                {"content": "Work nested ask", "labels": [lbl], "project_id": "p2sub", "added_at": "2026-12-02T12:00:00Z"},
+                {"content": "Unknown project ask", "labels": [lbl], "project_id": "p_unknown", "added_at": "2026-12-02T12:00:00Z"},
+                {"content": "Unlabeled Nov 30 junk", "labels": [], "project_id": "p1", "added_at": "2025-11-30T12:00:00Z", "due": {"date": "2025-11-30"}},
+                {"content": "Approve deploy gate", "labels": [lbl, "pennie"], "project_id": "p3", "added_at": "2026-12-03T15:00:00Z", "due": {"date": "2999-12-11"}},
+                {"content": "Rotate old key", "labels": [lbl], "project_id": "p1", "added_at": "2026-12-08T15:00:00Z", "due": {"date": "2000-01-02T15:00:00Z"}},
+                {"content": "Undated older ask", "labels": [lbl], "project_id": "p3", "added_at": "2026-12-01T15:00:00Z", "due": None},
+            ], "next_cursor": None}))
+    else:
+        print(json.dumps({"results": [{"content": "Call the bank", "labels": ["noah"], "due": {"date": "2999-12-08"}, "project_id": "p3"},
+                                      {"content": "Delegate: tidy notes", "labels": ["agent"], "project_id": "p1"},
+                                      {"content": "Work-only task", "labels": [], "project_id": "p2", "due": {"date": "2000-01-01"}},
+                                      {"content": "Decide on the gate", "labels": ["agent"], "project_id": "p4"},
+                                      {"content": "Pay the old bill", "labels": [], "project_id": "p1", "due": {"date": "2000-01-02T15:00:00Z"}},
+                                      {"content": "Future thing", "labels": [], "project_id": "p3", "due": {"date": "2999-01-01"}}],
+                          "next_cursor": None}))
 else:
     print("write command refused by test", file=sys.stderr); sys.exit(9)
 """
@@ -608,6 +628,18 @@ class RunTests(unittest.TestCase):
             ({"hosts": [{"name": "x", "board": "a"}],
               "boards": {"a": {"path": str(self.d / "a.md"), "todoist": {"project": "A", "due_today_or_overdue": True}}}},
              "use projects"),
+            ({"hosts": [{"name": "x", "board": "a"}],
+              "boards": {"a": {"path": str(self.d / "a.md"), "todoist": {"label": ""}}}},
+             "non-empty name"),
+            ({"hosts": [{"name": "x", "board": "a"}],
+              "boards": {"a": {"path": str(self.d / "a.md"), "todoist": {"label": "@needs-noah"}}}},
+             "without '@'"),
+            ({"hosts": [{"name": "x", "board": "a"}],
+              "boards": {"a": {"path": str(self.d / "a.md"), "todoist": {"label": "needs-noah", "projects": ["Inbox"]}}}},
+             "cannot be combined"),
+            ({"hosts": [{"name": "x", "board": "a"}],
+              "boards": {"a": {"path": str(self.d / "a.md"), "todoist": {"label": "needs-noah", "due_today_or_overdue": True}}}},
+             "not used"),
             ({"hosts": [{"name": "x", "board": "a"}], "boards": {"a": {"path": str(self.d / "link" / "a.md")}}}, "symlink"),
         ]
         for extra, msg in bad:
@@ -734,6 +766,50 @@ class RunTests(unittest.TestCase):
         self.assertEqual(rsb.task_due_date({"due": {"date": "2026-12-08T03:00:00Z"}}, et), dt.date(2026, 12, 7))
         self.assertEqual(rsb.task_due_date({"due": {"date": "2026-12-08T11:00:00"}}, et), dt.date(2026, 12, 8))
         self.assertIsNone(rsb.task_due_date({"due": None}, et))
+
+    def test_todoist_age_days(self):
+        et = ZoneInfo("America/New_York")
+        today = dt.date(2026, 12, 10)
+        self.assertEqual(rsb.task_age_days({"added_at": "2026-12-03T15:00:00Z"}, today, et), 7)
+        # 2026-12-10T03:00:00Z is 2026-12-09 10 PM ET -> 1d old on Dec 10 ET.
+        self.assertEqual(rsb.task_age_days({"added_at": "2026-12-10T03:00:00Z"}, today, et), 1)
+        self.assertEqual(rsb.task_age_days({"created_at": "2026-12-10T15:00:00Z"}, today, et), 0)
+        self.assertEqual(rsb.task_age_days({"added_at": "2026-12-12T00:00:00Z"}, today, et), 0)
+        self.assertIsNone(rsb.task_age_days({}, today, et))
+
+    def test_todoist_label_mode_excludes_projects_and_drops_due_list(self):
+        cfg = json.loads(self.config.read_text())
+        cfg["boards"]["main"]["todoist"] = {"label": "needs-noah", "exclude_projects": ["Work"]}
+        self.config.write_text(json.dumps(cfg))
+        self.assertEqual(self.run_board().returncode, 0)
+        section = (self.vault / "_board.md").read_text().split("## Todoist: @needs-noah (3)")[1].split("## How states")[0]
+        self.assertIn("Read-only (`@needs-noah & !#Work`). The board never creates, closes or changes Todoist tasks.", section)
+        self.assertIn("| Task | Project | Age | Due |", section)
+        self.assertNotIn("Due today or overdue", section)
+        for absent in ("Work secret ask", "Work nested ask", "Unknown project ask", "Unlabeled Nov 30 junk"):
+            self.assertNotIn(absent, section)
+        # Overdue due-date task sorts before future due-date task, which sorts before undated task.
+        idx_overdue = section.index("| Rotate old key | Inbox |")
+        idx_future = section.index("| Approve deploy gate | Home |")
+        idx_undated = section.index("| Undated older ask | Home |")
+        self.assertLess(idx_overdue, idx_future)
+        self.assertLess(idx_future, idx_undated)
+        self.assertIn("2000-01-02 **(overdue)**", section)
+        self.assertIn("2999-12-11", section)
+        self.assertRegex(section, r"\| Undated older ask \| Home \| \d+d \| — \|")
+        # Read-only CLI calls only, passing --label needs-noah.
+        t_calls = [c["args"] for c in self.calls() if c["bin"] == "todoist"]
+        self.assertEqual({a[0] for a in t_calls}, {"projects", "list"})
+        self.assertTrue(any(a[0] == "list" and "--label" in a and "needs-noah" in a for a in t_calls))
+
+    def test_todoist_label_mode_empty(self):
+        cfg = json.loads(self.config.read_text())
+        cfg["boards"]["main"]["todoist"] = {"label": "empty-label", "exclude_projects": ["Work"]}
+        self.config.write_text(json.dumps(cfg))
+        self.assertEqual(self.run_board().returncode, 0)
+        text = (self.vault / "_board.md").read_text()
+        self.assertIn("## Todoist: @empty-label (0)", text)
+        self.assertIn("No open tasks.", text)
 
     def test_board_symlink_is_refused(self):
         target = self.d / "outside.md"

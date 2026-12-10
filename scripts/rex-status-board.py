@@ -165,17 +165,29 @@ def _bool(obj: dict[str, Any], key: str, what: str, default: bool) -> bool:
 def check_todoist_spec(spec: Any, board: str) -> dict[str, Any] | None:
     if spec is None:
         return None
-    if not isinstance(spec, dict) or not set(spec) <= {"projects", "exclude_projects", "project", "due_today_or_overdue"}:
-        raise BoardError(f"rex-status-board: board {board!r}: todoist takes projects, exclude_projects, "
+    allowed = {"label", "projects", "exclude_projects", "project", "due_today_or_overdue"}
+    if not isinstance(spec, dict) or not set(spec) <= allowed:
+        raise BoardError(f"rex-status-board: board {board!r}: todoist takes label, projects, exclude_projects, "
                          "project or due_today_or_overdue")
     for key in ("projects", "exclude_projects"):
         if key in spec and not (isinstance(spec[key], list) and all(isinstance(x, str) for x in spec[key])):
             raise BoardError(f"rex-status-board: board {board!r}: todoist {key} must be a list of names")
     if "project" in spec and not isinstance(spec["project"], str):
         raise BoardError(f"rex-status-board: board {board!r}: todoist project must be a name")
+    if "label" in spec:
+        lbl = spec["label"]
+        if not isinstance(lbl, str) or not lbl.strip() or lbl.strip().startswith("@"):
+            raise BoardError(f"rex-status-board: board {board!r}: todoist label must be a non-empty name without '@'")
     due = spec.get("due_today_or_overdue", False)
     if not isinstance(due, bool):
         raise BoardError(f"rex-status-board: board {board!r}: todoist due_today_or_overdue must be true or false")
+    if "label" in spec:
+        if "projects" in spec or "project" in spec:
+            raise BoardError(f"rex-status-board: board {board!r}: todoist label cannot be combined with projects or project")
+        if due:
+            raise BoardError(f"rex-status-board: board {board!r}: with label, due_today_or_overdue is not used "
+                             "(all matching labeled tasks are already listed)")
+        return spec
     selectors = [k for k in ("projects", "exclude_projects", "project") if k in spec]
     # Without the due list, exactly one selector. With it, "projects" are listed
     # in full and "exclude_projects" are left out of the due list.
@@ -1010,44 +1022,53 @@ def update_activity(tabs: list[Tab], prev: dict[str, Any], now: dt.datetime) -> 
 TodoistGroups = list[tuple[str, list[dict[str, Any]]]]
 
 
-def todoist_open_tasks(cfg: Config, spec: dict[str, Any], today: dt.date | None = None) -> TodoistGroups | str:
-    """Open tasks in groups, read-only (`todoist projects` and `todoist list` only).
+@dataclasses.dataclass(frozen=True)
+class TodoistLabelList:
+    label: str
+    exclude_projects: tuple[str, ...]
+    tasks: list[dict[str, Any]]
+    today: dt.date
+
+
+TodoistResult = TodoistGroups | TodoistLabelList | str
+
+
+def excluded_project_ids(projects: list[dict[str, Any]], exclude_names: set[str]) -> set[str]:
+    """IDs of projects whose name is in exclude_names, plus any nested sub-projects."""
+    if not exclude_names:
+        return set()
+    by_id = {p["id"]: p for p in projects if isinstance(p, dict) and "id" in p}
+    excluded: set[str] = set()
+    for pid, proj in by_id.items():
+        cur: str | None = pid
+        seen: set[str] = set()
+        while cur is not None and cur not in seen and cur in by_id:
+            seen.add(cur)
+            p = by_id[cur]
+            if p.get("name") in exclude_names:
+                excluded.add(pid)
+                break
+            parent = p.get("parent_id")
+            cur = str(parent) if parent is not None else None
+    return excluded
+
+
+def todoist_open_tasks(cfg: Config, spec: dict[str, Any], today: dt.date | None = None) -> TodoistResult:
+    """Open tasks, read-only (`todoist projects` and `todoist list` only).
 
     spec:
-      {"projects": [names]}           those projects, in full ([] lists nothing)
-      {"exclude_projects": [names]}   every other project, in full
-      {"project": name}               one project
+      {"label": name, "exclude_projects": [names]}   all open tasks with label,
+                                                     excluding listed projects (& sub-projects)
+      {"projects": [names]}                          those projects, in full ([] lists nothing)
+      {"exclude_projects": [names]}                  every other project, in full
+      {"project": name}                              one project
       add "due_today_or_overdue": true to also list, as one group, every task
       due today or earlier (ET) from the other projects, except exclude_projects.
     """
-    r = run_cmd([cfg.todoist_bin, "projects"], cfg.timeout_s)
-    if not r.ok:
-        return f"Todoist unavailable ({short_error(r.err)})"
-    try:
-        projects = json.loads(r.out)
-        projects = projects.get("results", projects) if isinstance(projects, dict) else projects
-        names = {p["id"]: p["name"] for p in projects}
-    except (json.JSONDecodeError, KeyError, TypeError, AttributeError):
-        return "Todoist projects reply was not understood"
-    due_list = bool(spec.get("due_today_or_overdue"))
-    exclude = set(spec.get("exclude_projects") or [])
-    if "projects" in spec:
-        full = [pid for pid, n in names.items() if n in spec["projects"]]
-    elif "project" in spec:
-        full = [pid for pid, n in names.items() if n == spec["project"]]
-    elif not due_list:
-        full = [pid for pid, n in names.items() if n not in exclude]
-    else:
-        full = []
-    due_from = [pid for pid, n in names.items() if pid not in full and n not in exclude] if due_list else []
-    if not full and not due_from:
-        return []
-    tasks: list[dict[str, Any]] = []
+    projects: list[dict[str, Any]] = []
     cursor = None
     for _ in range(20):
-        argv = [cfg.todoist_bin, "list", "--limit", "200"]
-        if len(full) == 1 and not due_from:
-            argv += ["--project-id", str(full[0])]
+        argv = [cfg.todoist_bin, "projects", "--limit", "200"]
         if cursor:
             argv += ["--cursor", cursor]
         r = run_cmd(argv, cfg.timeout_s)
@@ -1055,16 +1076,102 @@ def todoist_open_tasks(cfg: Config, spec: dict[str, Any], today: dt.date | None 
             return f"Todoist unavailable ({short_error(r.err)})"
         try:
             page = json.loads(r.out)
-        except json.JSONDecodeError:
-            return "Todoist reply was not JSON"
-        items = page.get("results", []) if isinstance(page, dict) else page
-        tasks += [x for x in items if not x.get("checked") and not x.get("is_deleted")]
-        cursor = page.get("next_cursor") if isinstance(page, dict) else None
+            items = page.get("results", page) if isinstance(page, dict) else page
+            if not isinstance(items, list):
+                return "Todoist projects reply was not understood"
+            projects.extend(items)
+            cursor = page.get("next_cursor") if isinstance(page, dict) else None
+        except (json.JSONDecodeError, KeyError, TypeError, AttributeError):
+            return "Todoist projects reply was not understood"
         if not cursor:
             break
+    try:
+        names = {p["id"]: p["name"] for p in projects}
+    except (KeyError, TypeError, AttributeError):
+        return "Todoist projects reply was not understood"
+
+    exclude = set(spec.get("exclude_projects") or [])
+    excluded_ids = excluded_project_ids(projects, exclude)
+
+    def fetch_tasks(extra_argv: list[str]) -> list[dict[str, Any]] | str:
+        out_tasks: list[dict[str, Any]] = []
+        next_cur = None
+        for _ in range(20):
+            argv = [cfg.todoist_bin, "list", *extra_argv, "--limit", "200"]
+            if next_cur:
+                argv += ["--cursor", next_cur]
+            res = run_cmd(argv, cfg.timeout_s)
+            if not res.ok:
+                return f"Todoist unavailable ({short_error(res.err)})"
+            try:
+                page = json.loads(res.out)
+            except json.JSONDecodeError:
+                return "Todoist reply was not JSON"
+            items = page.get("results", []) if isinstance(page, dict) else page
+            out_tasks += [x for x in items if not x.get("checked") and not x.get("is_deleted")]
+            next_cur = page.get("next_cursor") if isinstance(page, dict) else None
+            if not next_cur:
+                break
+        return out_tasks
 
     def order(x: dict[str, Any]) -> tuple:
-        return (x.get("child_order", 0), x.get("added_at") or "")
+        return (x.get("child_order", 0), x.get("added_at") or x.get("created_at") or "")
+
+    if "label" in spec:
+        label = spec["label"].strip()
+        fetched = fetch_tasks(["--label", label])
+        if isinstance(fetched, str):
+            return fetched
+        today = today or dt.datetime.now(cfg.timezone).date()
+        matched: list[dict[str, Any]] = []
+        for x in fetched:
+            labels = x.get("labels") or []
+            if label not in labels:
+                continue
+            pid = x.get("project_id")
+            # Fail closed on excluded projects (incl. sub-projects) and unknown project_ids when excluding.
+            if pid in excluded_ids or (exclude and pid not in names):
+                continue
+            due = task_due_date(x, cfg.timezone)
+            age = task_age_days(x, today, cfg.timezone)
+            matched.append({
+                **x,
+                "_project": names.get(pid, "—"),
+                "_due": due,
+                "_age_days": age,
+            })
+        matched.sort(key=lambda x: (
+            0 if x["_due"] is not None else 1,
+            x["_due"] or dt.date.max,
+            -(x["_age_days"]) if x["_age_days"] is not None else 1,
+            str(x["_project"]).lower(),
+            order(x),
+            str(x.get("content") or "").lower(),
+        ))
+        return TodoistLabelList(
+            label=label,
+            exclude_projects=tuple(spec.get("exclude_projects") or ()),
+            tasks=matched,
+            today=today,
+        )
+
+    due_list = bool(spec.get("due_today_or_overdue"))
+    if "projects" in spec:
+        full = [pid for pid, n in names.items() if n in spec["projects"]]
+    elif "project" in spec:
+        full = [pid for pid, n in names.items() if n == spec["project"]]
+    elif not due_list:
+        full = [pid for pid in names if pid not in excluded_ids]
+    else:
+        full = []
+    due_from = [pid for pid in names if pid not in full and pid not in excluded_ids] if due_list else []
+    if not full and not due_from:
+        return []
+    extra = ["--project-id", str(full[0])] if len(full) == 1 and not due_from else []
+    fetched = fetch_tasks(extra)
+    if isinstance(fetched, str):
+        return fetched
+    tasks = fetched
 
     groups: TodoistGroups = []
     for pid in full:
@@ -1093,6 +1200,19 @@ def task_due_date(task: dict[str, Any], tz: ZoneInfo) -> dt.date | None:
         return at.astimezone(tz).date() if at else None
     with contextlib.suppress(ValueError):
         return dt.date.fromisoformat(s[:10])
+    return None
+
+
+def task_age_days(task: dict[str, Any], today: dt.date, tz: ZoneInfo) -> int | None:
+    """Age in calendar days (ET) from added_at/created_at to today, clamped >= 0."""
+    raw = task.get("added_at") or task.get("created_at")
+    if not isinstance(raw, str) or len(raw) < 10:
+        return None
+    at = parse_time(raw)
+    if at is not None:
+        return max(0, (today - at.astimezone(tz).date()).days)
+    with contextlib.suppress(ValueError):
+        return max(0, (today - dt.date.fromisoformat(raw[:10])).days)
     return None
 
 
@@ -1152,7 +1272,7 @@ def host_problem_rows(results: list[HostResult], columns: int) -> list[str]:
 
 
 def render_main(cfg: Config, board: BoardConfig, results: list[HostResult], asks: list[Ask],
-                orphan_markers: list[Marker], todoist: TodoistGroups | str | None, now: dt.datetime) -> str:
+                orphan_markers: list[Marker], todoist: TodoistResult | None, now: dt.datetime) -> str:
     tz = cfg.timezone
     tabs = [t for r in results for t in r.tabs]
     out = [f"# {board.title}", ""]
@@ -1218,34 +1338,63 @@ def render_main(cfg: Config, board: BoardConfig, results: list[HostResult], asks
         out.append("")
 
     if todoist is not None:
-        out.append("## Todoist inbox (Noah)")
-        out.append("")
-        out.append("Read-only. The board never creates, closes or changes Todoist tasks.")
-        out.append("")
-        if isinstance(todoist, str):
-            out.append(todoist)
+        if isinstance(todoist, TodoistLabelList):
+            query = f"@{todoist.label}" + "".join(f" & !#{p}" for p in todoist.exclude_projects)
+            out.append(f"## Todoist: @{cell(todoist.label)} ({len(todoist.tasks)})")
             out.append("")
-        elif not any(tasks for _, tasks in todoist):
-            out.append("No open tasks.")
+            out.append(f"Read-only (`{cell(query)}`). The board never creates, closes or changes Todoist tasks.")
             out.append("")
+            if not todoist.tasks:
+                out.append("No open tasks.")
+                out.append("")
+            else:
+                out.append("| Task | Project | Age | Due |")
+                out.append("|---|---|---|---|")
+                for task in todoist.tasks:
+                    age = task.get("_age_days")
+                    age_s = f"{age}d" if age is not None else "—"
+                    due = task.get("_due")
+                    if due is None:
+                        due_s = "—"
+                    elif due < todoist.today:
+                        due_s = f"{due.isoformat()} **(overdue)**"
+                    else:
+                        due_s = due.isoformat()
+                    out.append(f"| {cell(task.get('content'), 160)} | {cell(task.get('_project') or '—', 60)} | {age_s} | {due_s} |")
+                out.append("")
         else:
-            for project, tasks in todoist:
-                out.append(f"### {cell(project)} ({len(tasks)})")
+            label_cfg = board.todoist.get("label") if isinstance(board.todoist, dict) else None
+            if label_cfg:
+                out.append(f"## Todoist: @{cell(label_cfg)}")
+            else:
+                out.append("## Todoist inbox (Noah)")
+            out.append("")
+            out.append("Read-only. The board never creates, closes or changes Todoist tasks.")
+            out.append("")
+            if isinstance(todoist, str):
+                out.append(todoist)
                 out.append("")
-                if not tasks:
-                    out.append("None.")
-                for task in tasks:
-                    labels = " ".join(f"`{cell(l)}`" for l in task.get("labels") or [])
-                    due = (task.get("due") or {}).get("date")
-                    bits = [cell(task.get("content"), 160)]
-                    if task.get("_project"):
-                        bits.append(f"_{cell(task['_project'])}_")
-                    if due:
-                        bits.append(f"due {cell(due)}")
-                    if labels:
-                        bits.append(labels)
-                    out.append("- " + " · ".join(bits))
+            elif not any(tasks for _, tasks in todoist):
+                out.append("No open tasks.")
                 out.append("")
+            else:
+                for project, tasks in todoist:
+                    out.append(f"### {cell(project)} ({len(tasks)})")
+                    out.append("")
+                    if not tasks:
+                        out.append("None.")
+                    for task in tasks:
+                        labels = " ".join(f"`{cell(l)}`" for l in task.get("labels") or [])
+                        due = (task.get("due") or {}).get("date")
+                        bits = [cell(task.get("content"), 160)]
+                        if task.get("_project"):
+                            bits.append(f"_{cell(task['_project'])}_")
+                        if due:
+                            bits.append(f"due {cell(due)}")
+                        if labels:
+                            bits.append(labels)
+                        out.append("- " + " · ".join(bits))
+                    out.append("")
 
     out += legend(cfg)
     return "\n".join(out) + "\n"
@@ -1414,7 +1563,7 @@ def build_boards(cfg: Config, results: list[HostResult], now: dt.datetime, log: 
                      timers if t.machine.lower() == local else {})
         matched = {tab_task_id(t) for t in tabs}
         orphans = [m for m in markers if m.id not in matched]
-        todo = todoist_open_tasks(cfg, board.todoist) if board.todoist else None
+        todo = todoist_open_tasks(cfg, board.todoist, today=now.astimezone(cfg.timezone).date()) if board.todoist else None
         texts[board.name] = render_main(cfg, board, mine, asks, orphans, todo, now)
     return texts
 
