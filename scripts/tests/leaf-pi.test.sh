@@ -17,7 +17,7 @@ mkdir -p "$REPO/scripts" "$REPO/config/leaf" "$REPO/templates/leaf" "$STUB" || d
 cp "$ROOT/scripts/setup-leaf-pi.sh" "$REPO/scripts/" || die "copy installer"
 cp "$ROOT/templates/leaf/leaf-review-tools.ts" "$REPO/templates/leaf/" || die "copy template"
 TEMPLATE="$REPO/templates/leaf/leaf-review-tools.ts"
-SKILLS="leaf leaf-plan leaf-review leaf-config leaf-sim"
+SKILLS="leaf leaf-plan leaf-review leaf-config leaf-sim leaf-design"
 
 # Fixture leaf: `agent skill <name>` prints a skill; every run is logged with
 # its HOME and the names of its environment variables.
@@ -48,7 +48,7 @@ UP="$H/.pi/agent/extensions/leaf-margin.ts"
 skill() { printf '%s/.agents/skills/%s/SKILL.md' "$H" "$1"; }
 expected_skill() { printf -- '---\nname: %s\ndescription: fixture skill %s\n---\n\n# %s\n' "$1" "$1" "$1"; }
 stamped_skill() { printf -- '---\nname: %s\ndescription: fixture skill %s\nmetadata:\n  leaf-skill: "0123456789abcdef"\n---\n\n# %s\n' "$1" "$1" "$1"; }
-# The opening comment block Leaf v0.20.2 writes, then a stand-in body.
+# The opening comment block Leaf v0.21.1 writes, then a stand-in body.
 UPSTREAM_HEAD='/**
  * leaf-margin: hand plans and changes to the person for review in leaf.
  *
@@ -97,20 +97,20 @@ before="$(tree)"; run --apply
 [ "$RC" = 1 ] && has "./dot leaf --apply first" && [ "$(tree)" = "$before" ] \
   && ok "--apply needs the pinned leaf and writes nothing without it" || bad "--apply needs the pinned leaf and writes nothing without it"
 fresh with-leaf; before="$(tree)"; run
-[ "$RC" = 0 ] && has "Pi extension: not installed" && has "skill leaf-sim: not installed" && [ "$(tree)" = "$before" ] \
+[ "$RC" = 0 ] && has "Pi extension: not installed" && has "skill leaf-sim: not installed" && has "skill leaf-design: not installed" && [ "$(tree)" = "$before" ] \
   && ok "dry-run (default) reports every install and writes nothing" || bad "dry-run (default) reports every install and writes nothing"
 run --apply
 if [ "$RC" = 0 ] && cmp -s "$EXT" "$TEMPLATE" && all_skills_installed && has "installed $EXT" \
   && [ ! -e "$H/.local/state/dotfiles/leaf-backups" ]; then
-  ok "--apply installs the extension and the five skills from leaf agent skill"
-else bad "--apply installs the extension and the five skills from leaf agent skill"; fi
+  ok "--apply installs the extension and the six skills from leaf agent skill"
+else bad "--apply installs the extension and the six skills from leaf agent skill"; fi
 run --check
 [ "$RC" = 0 ] && has "match leaf 9.9.9" && ok "--check passes after --apply" || bad "--check passes after --apply"
 run --apply
 [ "$RC" = 0 ] && ! has "installed /" && has "nothing to do" && [ ! -e "$H/.local/state/dotfiles/leaf-backups" ] && ok "--apply is idempotent" || bad "--apply is idempotent"
 
 # --- how leaf runs -------------------------------------------------------------------
-if [ -s "$CALLS" ] && ! grep -v '^argv=agent skill leaf\(-plan\|-review\|-config\|-sim\)\? ' "$CALLS" | grep -q . \
+if [ -s "$CALLS" ] && ! grep -v '^argv=agent skill leaf\(-plan\|-review\|-config\|-sim\|-design\)\? ' "$CALLS" | grep -q . \
   && ! grep -q "HOME=$H " "$CALLS" && ! grep -Eq 'env=.*(REX_CONFIG|XDG_CONFIG_HOME|PI_CODING_AGENT_DIR)' "$CALLS"; then
   ok "leaf runs only as 'leaf agent skill <name>', with a temporary HOME and no Rex or XDG config"
 else bad "leaf runs only as 'leaf agent skill <name>', with a temporary HOME and no Rex or XDG config"; cat "$CALLS"; fi

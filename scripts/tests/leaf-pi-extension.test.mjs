@@ -8,6 +8,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -28,17 +29,17 @@ const test = async (name, fn) => {
 
 // Stub packages beside a copy of the template, so its bare imports resolve.
 const stubPackage = (name, source) => {
-  const dir = join(work, 'node_modules/@earendil-works', name);
+  const dir = join(work, 'node_modules', name);
   mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: `@earendil-works/${name}`, type: 'module', exports: './index.js' }));
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name, type: 'module', exports: './index.js' }));
   writeFileSync(join(dir, 'index.js'), source);
 };
-stubPackage('pi-ai', `export const Type = {
+stubPackage('typebox', `export const Type = {
   Object: (properties) => ({ kind: 'Object', properties }),
   String: (options) => ({ kind: 'String', ...options }),
   Optional: (schema) => ({ kind: 'Optional', schema }),
 };\n`);
-stubPackage('pi-coding-agent', 'export const defineTool = (tool) => tool;\n');
+stubPackage('@earendil-works/pi-coding-agent', 'export const defineTool = (tool) => tool;\n');
 copyFileSync(template, join(work, 'leaf-review-tools.ts'));
 const mod = await import(pathToFileURL(join(work, 'leaf-review-tools.ts')).href);
 
@@ -176,10 +177,12 @@ try {
       let piRoot = dirname(dirname(realpathSync(piPath)));
       if (piRoot.endsWith('/dist')) piRoot = dirname(piRoot);
       const { createJiti } = await import(pathToFileURL(join(piRoot, 'node_modules/jiti/lib/jiti.mjs')).href);
+      const piRequire = createRequire(join(piRoot, 'package.json'));
       // The aliases Pi's extension loader uses (dist/core/extensions/loader.js).
       const jiti = createJiti(import.meta.url, { moduleCache: false, alias: {
         '@earendil-works/pi-coding-agent': join(piRoot, 'dist/index.js'),
         '@earendil-works/pi-ai': join(piRoot, 'dist/core/extensions/pi-ai-extension-view.js'),
+        typebox: piRequire.resolve('typebox'),
       } });
       const tools = async (path) => {
         const registered = [];

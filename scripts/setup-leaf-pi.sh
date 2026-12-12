@@ -4,11 +4,11 @@
 #
 #   ~/.pi/agent/extensions/leaf-review-tools.ts  from templates/leaf/: Leaf's two
 #       review tools, offered only in interactive Pi sessions in Rex/tmux/Herdr.
-#   ~/.agents/skills/<name>/SKILL.md  Leaf's five skills, exactly as the pinned
+#   ~/.agents/skills/<name>/SKILL.md  Leaf's six skills, exactly as the pinned
 #       ~/.local/bin/leaf prints them with `leaf agent skill <name>`.
 #   ~/.pi/agent/extensions/leaf-margin.ts  Leaf's own extension (registers the
 #       tools everywhere); removed, after a backup, only when it starts with the
-#       exact opening comment block `leaf agent setup` writes (Leaf v0.20.2). Any
+#       exact opening comment block `leaf agent setup` writes (Leaf v0.21.1). Any
 #       other file there is refused.
 #
 # PI_CODING_AGENT_DIR must be absolute: ./dot update and doctor run this from
@@ -36,9 +36,9 @@ EXT="$EXT_DIR/leaf-review-tools.ts"
 UPSTREAM="$EXT_DIR/leaf-margin.ts"
 AGENTS_DIR="$HOME/.agents"
 SKILLS_DIR="$AGENTS_DIR/skills"
-SKILLS="leaf leaf-plan leaf-review leaf-config leaf-sim"
+SKILLS="leaf leaf-plan leaf-review leaf-config leaf-sim leaf-design"
 LEAF="$HOME/.local/bin/leaf"
-# The opening comment block of Leaf's integrations/pi/leaf-margin.ts (v0.20.2),
+# The opening comment block of Leaf's integrations/pi/leaf-margin.ts (v0.21.1),
 # all six lines.
 UPSTREAM_HEADER='/**
  * leaf-margin: hand plans and changes to the person for review in leaf.

@@ -139,13 +139,21 @@ run the local SDK regression, then `/reload` every running Pi session:
 
 ```bash
 node scripts/tests/pi-compaction-tools.test.mjs
+# When `pi` on PATH is a wrapper, pass the resolved Pi CLI binary explicitly:
+node scripts/tests/pi-compaction-tools.test.mjs --pi-bin /path/to/pi
+# (or PI_BIN=/path/to/pi)
 ```
 
-The regression covers both legacy checkpoints and current Pi compaction entries
-through resume and reload, including Codemode's grammar input. It uses synthetic
-history, fabricated credentials, and a loopback endpoint, then aborts at the
-final-payload hook; it does not contact a model, load MCP, or touch live histories.
-It requires a current npm-installed Pi with the reviewed Codex model catalog.
+The regression covers `openai-codex/gpt-6.1-sol` (required baseline) plus
+`openai-codex/gpt-6.2-sol` and `openai-codex/gpt-6.3-astra` when present in the
+installed Pi catalog (absent newer models are skipped for supported older Pi
+releases). For each model it verifies both legacy checkpoints and current Pi
+compaction entries through resume and reload, including Codemode's grammar
+input. It uses synthetic history, fabricated credentials, and a loopback
+endpoint, then aborts at the final-payload hook; it does not contact a model,
+load MCP, or touch live histories. It requires an npm-installed Pi (located via
+`--pi-bin`, `PI_BIN`, or `PATH`, skipping wrapper scripts ahead of an npm Pi on
+`PATH`).
 
 On Pi 0.84.4+, compaction timing belongs in `settings.json` → `compaction`;
 `agent/pi-codex-compaction.json` is a legacy fallback only. Native compaction

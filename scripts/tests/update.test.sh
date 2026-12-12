@@ -202,21 +202,21 @@ case "$*" in
   "rexboard --check")
     case "${STUB_REXBOARD:-match}" in
       missing) echo "rexboard is not installed at /x/rexboard (./dot rexboard --apply)"; exit 3 ;;
-      differs) echo "rexboard at /x/rexboard differs from the pinned 0.36.0 build (rexboard 0.37.0)" >&2; exit 1 ;;
+      differs) echo "rexboard at /x/rexboard differs from the pinned 0.37.0 build (rexboard 0.38.0)" >&2; exit 1 ;;
       *) echo "rexboard 0.37.0 installed with Homebrew (vanducng/tap/rexboard); Homebrew manages its version." ;;
     esac ;;
   "leaf pi --check")
     case "${STUB_LEAF_PI:-match}" in
       missing) echo "Leaf's Pi integration is not installed (./dot leaf pi --apply)"; exit 3 ;;
       drift) echo "Pi extension: not installed (/x/leaf-review-tools.ts)"; echo "leaf pi: drift (./dot leaf pi to review, then ./dot leaf pi --apply)" >&2; exit 1 ;;
-      *) echo "Pi extension: current (/x/leaf-review-tools.ts)"; echo "leaf pi: extension and skills match leaf 0.20.2 and templates/leaf." ;;
+      *) echo "Pi extension: current (/x/leaf-review-tools.ts)"; echo "leaf pi: extension and skills match leaf 0.21.1 and templates/leaf." ;;
     esac ;;
   "leaf --check")
     case "${STUB_LEAF:-match}" in
       missing) echo "leaf is not installed at /x/leaf (./dot leaf --apply)"; exit 3 ;;
-      nopath) echo "leaf at /x/leaf matches the pinned 0.20.2 build."
+      nopath) echo "leaf at /x/leaf matches the pinned 0.21.1 build."
               echo "leaf is not on the default PATH (/usr/local/bin); Leaf's Rex plugin would fall back to cargo install" >&2; exit 1 ;;
-      *) echo "leaf at /x/leaf matches the pinned 0.20.2 build."
+      *) echo "leaf at /x/leaf matches the pinned 0.21.1 build."
          echo "Leaf's Rex block is already in /x/init.lua; ./dot rex config keeps it." ;;
     esac ;;
 esac
@@ -1273,7 +1273,7 @@ if [ "$RC" = 0 ] && has "- rexboard: not installed (./dot rexboard --apply to op
 else bad "rexboard: not installed is a skip, not a warning, and installs nothing"; fi
 fresh
 STUB_REXBOARD=differs run_update
-if [ "$RC" = 0 ] && has "! rexboard check failed (exit 1)" && has "differs from the pinned 0.36.0 build" \
+if [ "$RC" = 0 ] && has "! rexboard check failed (exit 1)" && has "differs from the pinned 0.37.0 build" \
   && ! grep -q '^rexboard --apply' "$TMP/calls" && grep -Eq '^Summary: .*1 warning, 0 failed' "$OUT"; then
   ok "rexboard: a differing binary is a warning and is left alone"
 else bad "rexboard: a differing binary is a warning and is left alone"; fi
@@ -1286,7 +1286,7 @@ else bad "rexboard: --dry-run runs the same read-only check"; fi
 # --- 9c: Leaf is checked read-only, never installed, replaced, or rex-installed ------
 fresh
 run_update
-if [ "$RC" = 0 ] && has "✓ leaf check — leaf at /x/leaf matches the pinned 0.20.2 build." \
+if [ "$RC" = 0 ] && has "✓ leaf check — leaf at /x/leaf matches the pinned 0.21.1 build." \
   && [ "$(count_calls "leaf --check")" = 1 ] && ! grep -q '^leaf --apply' "$TMP/calls"; then
   ok "leaf: an installed leaf passes a read-only check (never --apply)"
 else bad "leaf: an installed leaf passes a read-only check (never --apply)"; show_calls; fi

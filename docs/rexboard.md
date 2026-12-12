@@ -37,7 +37,7 @@ in a Rex pane report on their own.
 
 The release has no GitHub attestation, so the pins are the trust anchor. The
 archive checksum matches the release's `SHA256SUMS`; the binary checksum is of
-the `rexboard` file inside that archive, and matches the copy on the VPS.
+the `rexboard` file inside that archive.
 `release.pins` is read as data, never sourced. Checks never run the binary.
 
 ## What the installer never does

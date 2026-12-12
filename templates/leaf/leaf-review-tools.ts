@@ -41,7 +41,7 @@
 
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { Type } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import { defineTool, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 export const TOOL_NAMES = ["leaf_review_plan", "leaf_review_changes"] as const;
