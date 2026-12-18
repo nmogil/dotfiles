@@ -44,28 +44,15 @@ RUNS = STATE_ROOT / "runs"
 LOCK = STATE_ROOT / "run.lock"
 REX_STATE = HOME / ".local/state/rex/servers"
 SHELLS = {"zsh", "bash", "sh", "fish", "dash"}
-SHELL_HELPERS = ("gitstatusd",)  # prompt helpers that live under an idle shell
-IDLE_STATES = {"idle", "done", "-"}  # "-": no status (decided per program kind)
+SHELL_HELPERS = ("gitstatusd",)
+IDLE_STATES = {"idle", "done", "-"}
 KEEP_RUNS = 8
-# Seconds to wait for the Rex app to relaunch the server.
 RECONNECT_WAIT = float(os.environ.get("REX_SAFE_UPGRADE_RECONNECT_WAIT", 90))
-# rexume (github.com/Entwining/rexume) also reopens agents after a server
-# restart. A run pauses its systemd user unit so the two don't both type.
 REXUME_UNIT = "rexume"
 
 
-# ------------------------------------------------------------ external tools
-
-# Each external command is resolved once, to the canonical absolute path of
-# an executable found in an absolute PATH entry, and always run from that
-# path. A later lookup could find a different binary: when a test's fake
-# `rex` directory was deleted under a still-running run, PATH fell through to
-# the real /usr/bin/rex and stopped the real server (2026-11-25).
 _BINS: dict[str, str | None] = {}
 
-# Test mode: the test suite sets this to its fixture root, a directory holding
-# TEST_ROOT_MARKER, the fakes in bin/, and HOME and XDG_RUNTIME_DIR. Defense in
-# depth only; the suite's real boundary is running in an isolated sandbox.
 TEST_ROOT_ENV = "REX_SAFE_UPGRADE_TEST_ROOT"
 TEST_ROOT_MARKER = ".rex-safe-upgrade-test-root"
 TEST_MODE = TEST_ROOT_ENV in os.environ
@@ -73,7 +60,7 @@ TEST_MODE = TEST_ROOT_ENV in os.environ
 
 def resolve_bin(name: str) -> str | None:
     for d in os.environ.get("PATH", "").split(os.pathsep):
-        if not d or not os.path.isabs(d):  # "" and relative entries mean the cwd
+        if not d or not os.path.isabs(d):
             continue
         cand = os.path.join(d, name)
         if os.path.isfile(cand) and os.access(cand, os.X_OK):
@@ -96,8 +83,6 @@ def under(path: str, root: str) -> bool:
 
 
 def test_mode_problems() -> list[str]:
-    """In test mode, everything this tool can reach must be a fixture: refuse
-    to run otherwise. Resolves and pins rex and systemctl."""
     if not TEST_MODE:
         return []
     root = os.environ.get(TEST_ROOT_ENV, "")
@@ -110,7 +95,7 @@ def test_mode_problems() -> list[str]:
     if not under(fakes, root):
         return [f"{root}/bin resolves to {fakes}, outside the fixture root"]
     for name in ("rex", "systemctl"):
-        found = _BINS[name] = resolve_bin(name)  # pinned: what is checked is what runs
+        found = _BINS[name] = resolve_bin(name)
         if not found or os.path.dirname(found) != fakes:
             out.append(f"{name} resolves to {found}, not a fake in {fakes}")
     for var in ("HOME", "XDG_RUNTIME_DIR"):
@@ -122,15 +107,10 @@ def test_mode_problems() -> list[str]:
     return out
 
 
-# ---------------------------------------------------------------- rex helpers
-
 class RexError(Exception):
     pass
 
 
-# The server a run works on, as the address it reported. Once set, every rex
-# call goes to exactly that address (`rex -S`), so a run can't inspect one
-# server and stop another. Carried through the systemd-run handoff.
 _ENDPOINT: str | None = None
 
 
@@ -161,7 +141,6 @@ def rex_json(*args: str) -> dict:
 
 
 def block_call(session: str, block: str, method: str) -> dict | None:
-    """None when the call fails; callers decide whether that blocks."""
     try:
         return rex_json("block", "call", "-s", session, "-b", block, method)
     except RexError:
@@ -169,7 +148,6 @@ def block_call(session: str, block: str, method: str) -> dict | None:
 
 
 def server_info(endpoint: str | None = None) -> dict | None:
-    """`rex whoami`; with endpoint, of exactly the server at that address."""
     try:
         return rex_json(*(["-S", endpoint] if endpoint else []), "whoami", "--json")
     except RexError:
@@ -180,7 +158,6 @@ IDENTITY = ("instance_id", "pid", "endpoint")
 
 
 def identity(info: dict | None) -> tuple | None:
-    """(instance id, pid, endpoint), only when all three are known."""
     ids = tuple((info or {}).get(k) for k in IDENTITY)
     return ids if all(ids) else None
 
@@ -190,8 +167,6 @@ def same_server(a: dict | None, b: dict | None) -> bool:
 
 
 def socket_path(endpoint) -> str | None:
-    """The socket path of a local unix endpoint (unix:///path), else None:
-    tcp, tailnet, https, host labels and relative paths are all rejected."""
     if not isinstance(endpoint, str) or not endpoint.startswith("unix://"):
         return None
     path = endpoint[len("unix://"):]
@@ -199,24 +174,19 @@ def socket_path(endpoint) -> str | None:
 
 
 def listening_socket_inodes(path: str) -> set[str]:
-    """Inodes of the listening stream sockets bound to path, from
-    /proc/net/unix (a name alone also matches datagram sockets and unlinked
-    listeners that kept it)."""
     inodes = set()
     try:
         lines = Path("/proc/net/unix").read_text().splitlines()[1:]
     except OSError:
         return inodes
     for line in lines:
-        f = line.split(None, 7)  # Num RefCount Protocol Flags Type St Inode Path
-        if len(f) == 8 and f[7] == path and f[4] == "0001" and int(f[3], 16) & 0x10000:  # stream, listening
+        f = line.split(None, 7)
+        if len(f) == 8 and f[7] == path and f[4] == "0001" and int(f[3], 16) & 0x10000:
             inodes.add(f[6])
     return inodes
 
 
 def socket_peer(path: str) -> tuple[int, int] | None:
-    """(pid, uid) of the process that listens on the socket that actually
-    answers at path, from SO_PEERCRED; None if nothing accepts there."""
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(5)
@@ -229,8 +199,6 @@ def socket_peer(path: str) -> tuple[int, int] | None:
 
 
 def open_fd_targets(pid: int) -> set[str] | None:
-    """What each open fd of pid points to; None if the list can't be read.
-    An fd closed while it is being read is skipped."""
     try:
         names = os.listdir(f"/proc/{pid}/fd")
     except OSError:
@@ -247,10 +215,6 @@ def open_fd_targets(pid: int) -> set[str] | None:
 
 
 def local_server_problem(info: dict) -> str | None:
-    """Why the server isn't verifiably this machine's own Rex server, or None.
-    The endpoint must be a local unix socket, and the reported pid a local
-    rex process of this account that holds that socket. A remote or
-    unverifiable server is never stopped."""
     endpoint, pid = info.get("endpoint"), info.get("pid")
     path = socket_path(endpoint)
     if not path:
@@ -258,7 +222,7 @@ def local_server_problem(info: dict) -> str | None:
     if not isinstance(pid, int) or pid <= 1:
         return f"the server reported no usable pid ({pid!r})"
     try:
-        exe = os.readlink(f"/proc/{pid}/exe")  # exe_name() drops " (deleted)" (package upgraded)
+        exe = os.readlink(f"/proc/{pid}/exe")
         uid = os.stat(f"/proc/{pid}").st_uid
     except OSError:
         return f"server pid {pid} isn't a process on this machine that can be inspected"
@@ -274,7 +238,6 @@ def local_server_problem(info: dict) -> str | None:
         return f"couldn't read server pid {pid}'s open files"
     if not any(f"socket:[{i}]" in fds for i in inodes):
         return f"server pid {pid} doesn't hold the socket at {path}"
-    # The listener that actually answers at the path must be that process.
     peer = socket_peer(path)
     if peer is None:
         return f"nothing accepts connections at {path}"
@@ -291,8 +254,6 @@ def installed_version() -> str:
     m = re.match(r"rex (\S+)", out)
     return m.group(1) if m else "?"
 
-
-# ----------------------------------------------------------- process helpers
 
 def proc_env(pid: int) -> dict[str, str]:
     try:
@@ -336,7 +297,6 @@ def proc_parent(pid: int) -> int:
 
 
 def proc_stat(pid: int) -> list[str]:
-    """Fields after the command name: state, ppid, pgrp, session, tty_nr, tpgid, ..."""
     try:
         return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
     except (OSError, IndexError):
@@ -344,15 +304,10 @@ def proc_stat(pid: int) -> list[str]:
 
 
 def exe_name(path: str) -> str:
-    """The file name of an executable as /proc/<pid>/exe or Rex shows it.
-    Linux appends " (deleted)" once a running executable was replaced, as
-    after a node, pi, shell or rex package upgrade; that is still the same
-    program. Every executable-based comparison goes through here."""
     return os.path.basename(str(path).removesuffix(" (deleted)"))
 
 
 def proc_exe_name(pid: int) -> str:
-    """Name of the running executable, as Rex reports it ("node" for Pi)."""
     try:
         return exe_name(os.readlink(f"/proc/{pid}/exe"))
     except OSError:
@@ -367,7 +322,6 @@ def proc_cwd(pid: int) -> str | None:
 
 
 def proc_children(pid: int) -> list[int]:
-    """Live (not zombie) children, from /proc."""
     out = []
     for d in os.listdir("/proc"):
         if d.isdigit():
@@ -378,7 +332,6 @@ def proc_children(pid: int) -> list[int]:
 
 
 def proc_start_wall(pid: int) -> float | None:
-    """Wall-clock start time, from the boot-relative start in /proc."""
     ticks = proc_start_ticks(pid)
     if ticks is None:
         return None
@@ -395,17 +348,11 @@ def descendants(pid: int) -> list[int]:
     return seen
 
 
-# Shell options that take the next argument (bash, zsh, fish).
 SHELL_OPTS_WITH_ARG = {"-O", "+O", "-o", "+o", "--rcfile", "--init-file", "--init-command"}
-# Options that a shell showing a prompt may have been started with.
 PROMPT_OPTS = {"-l", "--login", "-i", "--interactive", "-il", "-li", "--noprofile", "--norc", "--no-rcs"}
 
 
 def shell_mode(argv: list[str]) -> str:
-    """How a shell was started: "prompt" (interactive or login shell),
-    "command" (`-c`, `-lc`, `-O extglob -c`, fish `--command`), "unknown"
-    (empty argv), or "other" (a script, or anything not recognized). Only
-    "prompt" and "command" are trusted; everything else fails closed."""
     if not argv:
         return "unknown"
     args, i, prompt = argv[1:], 0, True
@@ -416,7 +363,7 @@ def shell_mode(argv: list[str]) -> str:
         if a in SHELL_OPTS_WITH_ARG:
             i, prompt = i + 2, False
             continue
-        if a.startswith("--"):  # includes "--": a script or arguments follow
+        if a.startswith("--"):
             if a not in PROMPT_OPTS:
                 return "other"
         elif a.startswith("-") and len(a) > 1:
@@ -425,7 +372,7 @@ def shell_mode(argv: list[str]) -> str:
             if a not in PROMPT_OPTS:
                 prompt = False
         else:
-            return "other"  # a script file or an unknown option form
+            return "other"
         i += 1
     return "prompt" if prompt else "other"
 
@@ -435,17 +382,9 @@ def real_children(pid: int) -> list[int]:
 
 
 def resolve_foreground(proc: dict) -> tuple[dict, str | None, bool]:
-    """The pane's foreground program from Rex's `process` call, with a problem
-    (and whether it's hard) when it can't be trusted. When that program is a
-    shell running a command (`rex new -- sh -lc 'pi ...; exec $SHELL -l'`),
-    the program is the shell's one child, if that child shares the shell's
-    terminal and session and is in the terminal's foreground process group;
-    the result then has "wrapper": the shell's pid. A shell running a command
-    with one child that doesn't qualify is left as is, so the child counts as
-    a background process."""
     fg = dict(proc.get("foreground") or {})
     if fg.get("name"):
-        fg["name"] = exe_name(fg["name"])  # Rex names the executable: "bash (deleted)" is bash
+        fg["name"] = exe_name(fg["name"])
     pid = fg.get("pid")
     if not pid or fg.get("name") not in SHELLS:
         return fg, None, False
@@ -464,8 +403,6 @@ def resolve_foreground(proc: dict) -> tuple[dict, str | None, bool]:
     child, wst, cst = kids[0], proc_stat(pid), proc_stat(kids[0])
     if len(wst) < 6 or len(cst) < 6:
         return fg, "couldn't read the foreground shell's process state", True
-    # state ppid pgrp session tty_nr tpgid: same session and terminal, and the
-    # child's group is the terminal's foreground group.
     if cst[3] != wst[3] or cst[4] != wst[4] or cst[4] == "0" or int(cst[5]) <= 0 or cst[2] != cst[5]:
         return fg, None, False
     return ({"pid": child, "name": proc_exe_name(child), "cwd": proc_cwd(child) or fg.get("cwd"), "wrapper": pid},
@@ -473,7 +410,6 @@ def resolve_foreground(proc: dict) -> tuple[dict, str | None, bool]:
 
 
 def record_time(r: dict) -> float | None:
-    """A status record's updated_at as a timestamp ("...T18:54:32.088573996Z")."""
     m = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?Z", str(r.get("updated_at") or ""))
     if not m:
         return None
@@ -482,8 +418,6 @@ def record_time(r: dict) -> float | None:
 
 
 def attributed_to(r: dict, child: int, kind: str | None) -> bool:
-    """A status record owned by a wrapper shell describes its child only if it
-    was written after the child started and, for an agent, names it."""
     started, at = proc_start_wall(child), record_time(r)
     app = r.get("effective_app") or r.get("app")
     return (kind is None or app == kind) and started is not None and at is not None and at >= started + 0.05
@@ -497,8 +431,6 @@ def is_ancestor(ancestor: int, pid: int) -> bool:
     return False
 
 
-# ------------------------------------------------------------------ inventory
-
 @dataclass
 class Pane:
     session: str
@@ -507,15 +439,15 @@ class Pane:
     block: str
     fg_name: str = "-"
     fg_pid: int | None = None
-    fg_ticks: str | None = None  # start time: tells a reused pid apart
+    fg_ticks: str | None = None
     cwd: str = ""
-    state: str = "-"  # program_status state of the foreground program
-    kind: str = "shell"  # shell | pi | hermes | unknown
+    state: str = "-"
+    kind: str = "shell"
     resume_cmd: str | None = None
-    target: str | None = None  # session file or Hermes id being resumed
-    source: str = ""  # how the target was found
+    target: str | None = None
+    source: str = ""
     problem: str | None = None
-    hard: bool = False  # problem can't be waived with --allow-unresumable
+    hard: bool = False
     self_pane: bool = False
 
     @property
@@ -524,14 +456,13 @@ class Pane:
 
 
 def inventory(self_id: str | None) -> list[Pane]:
-    """self_id is "<block>:<pid>:<start ticks>" of the agent that started the run."""
     panes: list[Pane] = []
     for s in rex_json("ls", "--json").get("sessions", []):
         sid, slabel = s["session_id"], s.get("label", "")
         try:
             insp = rex_json("session", "inspect", sid, "--json")
             blocks = rex_json("block", "ls", "-s", sid, "--json").get("blocks", [])
-        except RexError:  # panes we can't see might run anything: block the run
+        except RexError:
             panes.append(Pane(session=sid, session_label=slabel, window_label="?", block=f"session {sid}",
                               kind="unknown", problem="couldn't list this session's panes from Rex", hard=True))
             continue
@@ -568,11 +499,6 @@ def agent_kind(fg_name: str, argv: list[str]) -> str | None:
 
 
 def program_state(records: list[dict], fg: dict, kind: str | None) -> tuple[str, bool]:
-    """(state, malformed) of the program running now, from the status records
-    that describe it: those it owns, and behind a wrapper, those the wrapper
-    owns that are attributable to it. Any record that isn't idle wins, so an
-    idle record can't hide a working one; a state Rex didn't define counts as
-    busy, and a record without a state makes the state unknown."""
     pid, wrapper = fg["pid"], fg.get("wrapper")
     mine = [r for r in records if (r.get("owner") or {}).get("pid") == pid]
     if wrapper:
@@ -588,8 +514,6 @@ def program_state(records: list[dict], fg: dict, kind: str | None) -> tuple[str,
 
 
 def process_tree(roots: list[int | None]) -> list[int]:
-    """Live processes in the trees under roots (roots included), from one
-    pass over /proc."""
     kids: dict[str, list[str]] = {}
     for d in os.listdir("/proc"):
         if d.isdigit():
@@ -609,10 +533,6 @@ def process_tree(roots: list[int | None]) -> list[int]:
 
 def scan_agents(p: Pane, records: list[dict], roots: list[int | None], skip: int | None,
                 wrapper: int | None) -> None:
-    """Hard problems for every agent in the pane's process trees, other than
-    skip, that is busy or hasn't reported. Only its own records can show an
-    agent idle (a wrapper's record can't be pinned on one of several
-    agents); a wrapper's record that isn't idle still counts against it."""
     for pid in process_tree(roots):
         kind = agent_kind(proc_exe_name(pid), proc_cmdline(pid))
         if not kind or pid == skip:
@@ -639,10 +559,6 @@ def inspect_pane(p: Pane) -> None:
     fg, problem, hard = resolve_foreground(proc)
     top = (proc.get("child") or {}).get("pid")
     records = status.get("records") or []
-    # First, before any finding that can be waived or ends the inspection:
-    # every agent anywhere in the pane's process tree that is, or may be,
-    # mid-task is a hard problem. The pane's own program (when it resolved)
-    # is judged by the classification below, which never returns earlier.
     main_fg = None if problem else fg.get("pid")
     scan_agents(p, records, roots=[top, raw_fg], skip=main_fg, wrapper=raw_fg)
     if problem:
@@ -655,7 +571,7 @@ def inspect_pane(p: Pane) -> None:
             p.kind = "unknown"
             add_problem(p, "Rex reports no foreground program", hard=True)
         else:
-            p.kind = "shell"  # pane has exited; nothing runs in it
+            p.kind = "shell"
         return
     p.fg_name, p.fg_pid = fg.get("name", "?"), fg["pid"]
     p.cwd = fg.get("cwd") or proc.get("home") or str(HOME)
@@ -663,16 +579,12 @@ def inspect_pane(p: Pane) -> None:
     argv = proc_cmdline(p.fg_pid)
     kind = agent_kind(p.fg_name, argv)
 
-    # The pane's program: busy or unknown status as hard problems, before any
-    # waivable finding below.
     p.state, malformed = program_state(records, fg, kind)
     if malformed:
         add_problem(p, "reported a status without a state", hard=True)
-    if kind and p.state == "-":  # an agent we can't see the state of might be mid-task
+    if kind and p.state == "-":
         add_problem(p, f"{kind} hasn't reported whether it's busy", hard=True)
 
-    # Jobs started from the pane's shell, from a shell running in front of it,
-    # or from the shell a wrapper runs (an interactive shell's own jobs).
     shells = {pid for pid in (top, raw_fg, p.fg_pid) if pid and proc_name(pid) in SHELLS}
     extra = sorted({c for sh in shells for c in real_children(sh)} - {p.fg_pid, raw_fg})
     if extra:
@@ -683,8 +595,8 @@ def inspect_pane(p: Pane) -> None:
     elif kind == "hermes":
         classify_hermes(p, argv)
     elif p.fg_name in SHELLS and (not fg.get("wrapper") or shell_mode(argv) == "prompt"):
-        p.kind = "unknown" if extra else "shell"  # a prompt (resolve_foreground checked the pane's own)
-    elif p.fg_name in SHELLS:  # a shell behind a wrapper, running a command of its own
+        p.kind = "unknown" if extra else "shell"
+    elif p.fg_name in SHELLS:
         p.kind = "unknown"
         add_problem(p, f"'{p.fg_name}' is running a command that can't be resumed")
     else:
@@ -700,7 +612,6 @@ def read_record(block: str) -> dict | None:
 
 
 def valid_record(rec: dict | None, pid: int, ticks: str | None) -> bool:
-    """A current-format record written by exactly this pi process."""
     return bool(rec and rec.get("v") == 2 and rec.get("pid") == pid and ticks
                 and rec.get("startTicks") == ticks and isinstance(rec.get("hasMessages"), bool))
 
@@ -717,7 +628,7 @@ def classify_pi(p: Pane) -> None:
         if rec.get("hasMessages"):
             add_problem(p, f"pi's recorded session file is missing: {sfile}")
             return
-        sfile = None  # session has no messages yet, so pi hasn't written it
+        sfile = None
     if not sfile:
         p.source = "pane record (empty session, reopens fresh pi)"
     agent_dir = rec.get("agentDir")
@@ -731,7 +642,6 @@ def classify_pi(p: Pane) -> None:
 
 def hermes_session(pid: int, argv: list[str]) -> tuple[str | None, str]:
     procs = [pid, *descendants(pid)]
-    # The TUI writes the live session id here whenever it starts or switches session.
     for c in procs:
         f = proc_env(c).get("HERMES_TUI_ACTIVE_SESSION_FILE")
         if f:
@@ -792,14 +702,7 @@ def print_plan(panes: list[Pane], running: str, installed: str) -> None:
         print(f"  {p.label:<{w}}  {p.kind:<7} {p.state:<8} {what}{' (this pane)' if p.self_pane else ''}")
 
 
-# ------------------------------------------------------------------ rexume
-
 def user_manager_env() -> dict[str, str] | None:
-    """Environment that points `systemctl --user` at this account's own user
-    manager, or None if that can't be established. XDG_RUNTIME_DIR must be an
-    absolute directory owned by this account (a root system unit gets it from
-    the systemd-run handoff); an inherited session bus address is dropped so
-    systemctl uses that directory."""
     env = {k: v for k, v in os.environ.items() if k != "DBUS_SESSION_BUS_ADDRESS"}
     runtime = os.environ.get("XDG_RUNTIME_DIR")
     if runtime is None:
@@ -819,8 +722,6 @@ def systemctl_user(*args: str) -> subprocess.CompletedProcess | None:
     if env is None:
         return None
     try:
-        # Own session: a signal sent to the run's process group (Ctrl+C, a
-        # group SIGTERM) can't kill it, least of all `start` during recovery.
         return subprocess.run([bin_path("systemctl"), "--user", *args], capture_output=True, text=True,
                               timeout=120, env=env, start_new_session=True)
     except (subprocess.TimeoutExpired, OSError):
@@ -828,9 +729,6 @@ def systemctl_user(*args: str) -> subprocess.CompletedProcess | None:
 
 
 def rexume_state() -> tuple[str, str]:
-    """("active" | "inactive" | "unknown", detail). Inactive only when the
-    user manager answered that rexume isn't running or isn't installed; an
-    unreachable manager, a timeout or an odd answer is "unknown"."""
     p = systemctl_user("is-active", REXUME_UNIT)
     if p is None:
         return "unknown", "couldn't run `systemctl --user` for this account's user manager"
@@ -858,9 +756,6 @@ def start_rexume(r: "Run") -> bool:
 
 
 class Interrupts:
-    """While rexume is paused: the first SIGTERM, SIGHUP or SIGINT unwinds the
-    run (SystemExit), so rexume is started again; once that recovery has
-    begun, further signals are ignored until it is done."""
     SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
 
     def __init__(self):
@@ -876,8 +771,6 @@ class Interrupts:
         for sig, handler in self.old.items():
             signal.signal(sig, handler)
 
-
-# ------------------------------------------------------------------- the run
 
 class Run:
     def __init__(self, run_dir: Path):
@@ -933,8 +826,6 @@ def do_run(args, first: dict) -> int:
 
 
 def run_locked(r: Run, args, first: dict) -> int:
-    """first: the identity checked (as this machine's own server) before any
-    call was bound to its address. Every later answer must be that server."""
     info = server_info()
     if not info:
         r.log("ABORT: no Rex server is running")
@@ -984,8 +875,6 @@ def run_locked(r: Run, args, first: dict) -> int:
 
 
 def restart_and_resume(r: Run, args, panes: list[Pane], info: dict) -> int:
-    """Pauses rexume (if it runs) for the restart and starts it again on every
-    way out once a stop was attempted. Can't tell whether it runs: abort."""
     state, detail = rexume_state()
     if state == "unknown":
         r.log(f"ABORT, nothing changed: couldn't tell whether rexume is running ({detail})")
@@ -993,7 +882,7 @@ def restart_and_resume(r: Run, args, panes: list[Pane], info: dict) -> int:
     if state == "inactive":
         return restart_phase(r, args, panes, info)
 
-    interrupts = Interrupts()  # armed before the stop: rexume is restarted on every way out
+    interrupts = Interrupts()
     try:
         result = 1
         try:
@@ -1009,14 +898,13 @@ def restart_and_resume(r: Run, args, panes: list[Pane], info: dict) -> int:
             result = e.code if isinstance(e.code, int) else 1
         finally:
             interrupts.recovering = True
-            started = start_rexume(r)  # also after a failed stop, in case it stopped anyway
+            started = start_rexume(r)
         return 8 if (not started and result == 0) else result
     finally:
         interrupts.restore()
 
 
 def list_resume_commands(r: Run, todo: list[Pane]) -> None:
-    """One line per pane, named by session and block ID: labels repeat."""
     for p in todo:
         r.log(f"  {p.label} [session {p.session}, block {p.block}]: {p.resume_cmd}")
     if todo:
@@ -1025,8 +913,6 @@ def list_resume_commands(r: Run, todo: list[Pane]) -> None:
 
 
 def final_checks(r: Run, args, panes: list[Pane], info: dict) -> int | None:
-    """Everything that blocks a run, checked again after rexume was paused
-    (which can take minutes), immediately before the stop."""
     if not same_server(server_info(info["endpoint"]), info):
         r.log("ABORT, nothing changed: the Rex server changed before the stop")
         return 3
@@ -1048,10 +934,6 @@ def restart_phase(r: Run, args, panes: list[Pane], info: dict) -> int:
     abort = final_checks(r, args, panes, info)
     if abort is not None:
         return abort
-    # `rex server stop` can't name an instance, only an address: check the
-    # server at that address once more, then stop exactly that address.
-    # Remaining window: another server replacing this one at the same address
-    # between these two commands would be the one stopped.
     endpoint, old_pid = info["endpoint"], info["pid"]
     if not same_server(server_info(endpoint), info):
         r.log("ABORT, nothing changed: the Rex server changed right before the stop")
@@ -1065,7 +947,7 @@ def restart_phase(r: Run, args, panes: list[Pane], info: dict) -> int:
         subprocess.run([bin_path("rex"), "-S", endpoint, "--autostart=false", "server", "stop"],
                        capture_output=True, text=True, timeout=120)
     except (subprocess.TimeoutExpired, OSError) as e:
-        r.log(f"warning: rex server stop: {e}")  # outcome checked below
+        r.log(f"warning: rex server stop: {e}")
     if not wait_for(lambda: not Path(f"/proc/{old_pid}").exists(), 90):
         manual(f"FAIL: server pid {old_pid} still running 90s after stop. Pane programs may already "
                "have stopped: check each pane, and where an agent is gone, type:")
@@ -1080,11 +962,7 @@ def restart_phase(r: Run, args, panes: list[Pane], info: dict) -> int:
     except OSError as e:
         r.log(f"warning: couldn't back up saved sessions: {e}")
 
-    # The Rex app reconnecting starts the new server through the login server.
-    # `rex server start` can't be told which address to serve, so this tool
-    # doesn't start one itself: an unverified server is no recovery.
     new = server_info() if wait_for(lambda: server_info() is not None, RECONNECT_WAIT) else None
-    # The replacement must be a complete, new server at the same address.
     if not new or identity(new) is None or new.get("endpoint") != endpoint or same_server(new, info):
         manual(f"FAIL: no new Rex server answered at {endpoint} within {RECONNECT_WAIT:.0f}s. Open the Rex app "
                f"(or run `rex server start`, and check `rex whoami` reports {endpoint}), then:")
@@ -1092,9 +970,6 @@ def restart_phase(r: Run, args, panes: list[Pane], info: dict) -> int:
     r.log(f"server back: {new.get('rex_version')} pid {new.get('pid')}, {new.get('session_count')} sessions")
     upgraded = new.get("rex_version") == installed_version()
 
-    # Rex reports no state that shows a restored shell waiting at an empty
-    # prompt: a shell with no children may be blocked in `read` or run any
-    # builtin, and typed text would go to it. So nothing is typed.
     if todo:
         r.log("Rex can't show that a restored shell is at an empty prompt, so nothing was typed. "
               "In each pane, once its prompt shows, type:")
@@ -1113,12 +988,7 @@ def prune_runs(keep: Path) -> None:
         shutil.rmtree(old, ignore_errors=True)
 
 
-# ----------------------------------------------------------------------- main
-
 def block_session(block: str) -> str | None:
-    """The session holding a block. Rex preview.23 sets only REX_BLOCK in new
-    terminals; `-s <block id>` resolves there but not on older servers. A
-    session that can't be listed is skipped."""
     try:
         sessions = rex_json("ls", "--json").get("sessions") or []
     except RexError:
@@ -1134,9 +1004,6 @@ def block_session(block: str) -> str | None:
 
 
 def caller_identity() -> str | None:
-    """block:pid:start of the agent this command runs under, if REX_BLOCK really
-    is our pane. Only that exact process is exempt from the busy check.
-    REX_SESSION is a hint: if it doesn't hold the block, search for it."""
     block = os.environ.get("REX_BLOCK")
     if not block:
         return None
@@ -1152,7 +1019,7 @@ def caller_identity() -> str | None:
 
 
 def main() -> int:
-    os.umask(0o077)  # logs and screen captures hold terminal contents
+    os.umask(0o077)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("command", nargs="?", default="plan", choices=["plan", "run"])
     ap.add_argument("--dry-run", action="store_true", help="with run: check everything, change nothing")
@@ -1161,9 +1028,8 @@ def main() -> int:
     ap.add_argument("--allow-unresumable", action="store_true",
                     help="restart even if some panes run programs that can't be resumed")
     ap.add_argument("--even-if-current", action="store_true", help="restart even if already up to date")
-    ap.add_argument("--self-id", help=argparse.SUPPRESS)  # block:pid:start of the calling agent
+    ap.add_argument("--self-id", help=argparse.SUPPRESS)
     ap.add_argument("--run-dir", help=argparse.SUPPRESS)
-    # The server the caller checked, carried through the systemd-run handoff.
     ap.add_argument("--endpoint", help=argparse.SUPPRESS)
     ap.add_argument("--instance-id", help=argparse.SUPPRESS)
     ap.add_argument("--server-pid", type=int, help=argparse.SUPPRESS)
@@ -1190,8 +1056,6 @@ def main() -> int:
               f"{args.instance_id}, pid {args.server_pid}); nothing changed.")
         return 3
     if args.command == "run":
-        # Checked on this first answer, before anything is bound to its
-        # address: a remote server may report a path that exists here too.
         if identity(info) is None:
             print("The Rex server didn't report its instance id, pid and endpoint; nothing changed.")
             return 3
@@ -1200,7 +1064,7 @@ def main() -> int:
             print(f"Not this machine's own Rex server ({local}); nothing changed.")
             return 3
     if info.get("endpoint"):
-        bind_endpoint(info["endpoint"])  # every later rex call goes to this server
+        bind_endpoint(info["endpoint"])
     running, installed = info.get("rex_version", "?"), installed_version()
     if args.self_id is None:
         args.self_id = caller_identity()
@@ -1234,8 +1098,6 @@ def main() -> int:
     if not is_ancestor(info.get("pid") or -1, os.getpid()):
         return do_run(args, info)
 
-    # Inside the Rex server's process tree: stopping the server would kill us,
-    # so check here, then hand the run to a transient systemd unit.
     if running == installed and not args.even_if_current:
         print(f"Server already runs {installed}; nothing to do.")
         return 0
@@ -1256,9 +1118,6 @@ def main() -> int:
     except FileNotFoundError as e:
         print(f"{e}; nothing changed.")
         return 2
-    # KillMode=mixed: stopping the unit sends SIGTERM to the run only, which
-    # then starts rexume again (if it paused it) before exiting; the rest of
-    # the unit is killed only after that, or after TimeoutStopSec.
     cmd = [systemd_run, *([] if os.getuid() == 0 else ["--user"]),
            f"--unit=rex-safe-upgrade-{stamp}", "--collect", "-p", "Type=exec",
            "-p", "KillMode=mixed", "-p", "TimeoutStopSec=300",
@@ -1270,7 +1129,7 @@ def main() -> int:
            f"--wait-idle={args.wait_idle}", f"--self-id={args.self_id or ''}"]
     cmd += [f for f, on in (("--allow-unresumable", args.allow_unresumable),
                             ("--even-if-current", args.even_if_current)) if on]
-    if TEST_MODE:  # a transient unit drops the test's environment, fakes included
+    if TEST_MODE:
         print("rex-safe-upgrade: test mode, refusing to start a systemd unit; nothing changed. Would run:\n  "
               + " ".join(shlex.quote(c) for c in cmd))
         return 2

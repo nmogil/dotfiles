@@ -1,7 +1,4 @@
 #!/usr/bin/env bash
-# Tests for scripts/setup-leaf-pi.sh (./dot leaf pi). Hermetic: a temp HOME, a
-# copy of the installer and template beside a fixture release.pins, a fixture
-# leaf that prints skills and logs how it was run, and a stub uname.
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 TMP="$(cd -P "$(mktemp -d)" && pwd -P)"
@@ -19,8 +16,6 @@ cp "$ROOT/templates/leaf/leaf-review-tools.ts" "$REPO/templates/leaf/" || die "c
 TEMPLATE="$REPO/templates/leaf/leaf-review-tools.ts"
 SKILLS="leaf leaf-plan leaf-review leaf-config leaf-sim leaf-design"
 
-# Fixture leaf: `agent skill <name>` prints a skill; every run is logged with
-# its HOME and the names of its environment variables.
 cat > "$TMP/leaf" <<EOF
 #!/bin/sh
 echo "argv=\$* HOME=\$HOME env=\$(env | cut -d= -f1 | sort | tr '\n' ' ')" >> "$CALLS"
@@ -48,7 +43,6 @@ UP="$H/.pi/agent/extensions/leaf-margin.ts"
 skill() { printf '%s/.agents/skills/%s/SKILL.md' "$H" "$1"; }
 expected_skill() { printf -- '---\nname: %s\ndescription: fixture skill %s\n---\n\n# %s\n' "$1" "$1" "$1"; }
 stamped_skill() { printf -- '---\nname: %s\ndescription: fixture skill %s\nmetadata:\n  leaf-skill: "0123456789abcdef"\n---\n\n# %s\n' "$1" "$1" "$1"; }
-# The opening comment block Leaf v0.21.1 writes, then a stand-in body.
 UPSTREAM_HEAD='/**
  * leaf-margin: hand plans and changes to the person for review in leaf.
  *
@@ -78,7 +72,6 @@ run() {
 has() { grep -Fq -- "$1" "$OUT"; }
 tree() { (cd "$H" && find . -mindepth 1 | LC_ALL=C sort); }
 
-# --- usage ---------------------------------------------------------------------
 fresh; run --bogus
 [ "$RC" = 2 ] && has usage && ok "unknown option exits 2" || bad "unknown option exits 2"
 fresh; run --force
@@ -89,7 +82,6 @@ fresh; run --force
 [ "$RC" = 0 ] && has "usage: ./dot leaf [" && ok "./dot leaf without pi still reaches the binary installer" \
   || bad "./dot leaf without pi still reaches the binary installer"
 
-# --- fresh machine ---------------------------------------------------------------
 fresh; run --check
 [ "$RC" = 3 ] && has "not installed" && [ ! -e "$CALLS" ] && ok "--check exits 3 when nothing is installed (without running leaf)" \
   || bad "--check exits 3 when nothing is installed (without running leaf)"
@@ -109,14 +101,12 @@ run --check
 run --apply
 [ "$RC" = 0 ] && ! has "installed /" && has "nothing to do" && [ ! -e "$H/.local/state/dotfiles/leaf-backups" ] && ok "--apply is idempotent" || bad "--apply is idempotent"
 
-# --- how leaf runs -------------------------------------------------------------------
 if [ -s "$CALLS" ] && ! grep -v '^argv=agent skill leaf\(-plan\|-review\|-config\|-sim\|-design\)\? ' "$CALLS" | grep -q . \
   && ! grep -q "HOME=$H " "$CALLS" && ! grep -Eq 'env=.*(REX_CONFIG|XDG_CONFIG_HOME|PI_CODING_AGENT_DIR)' "$CALLS"; then
   ok "leaf runs only as 'leaf agent skill <name>', with a temporary HOME and no Rex or XDG config"
 else bad "leaf runs only as 'leaf agent skill <name>', with a temporary HOME and no Rex or XDG config"; cat "$CALLS"; fi
 grep -q 'agent setup' "$CALLS" && bad "leaf agent setup is never run" || ok "leaf agent setup is never run"
 
-# --- what leaf agent setup left on Noah's machines ------------------------------------
 fresh with-leaf; printf '%s' "$UPSTREAM_TEXT" > "$UP"
 for name in $SKILLS; do mkdir -p "$(dirname "$(skill "$name")")"; stamped_skill "$name" > "$(skill "$name")"; done
 run --check
@@ -133,7 +123,6 @@ else bad "--apply (no --force) removes Leaf's generated leaf-margin.ts and rewri
 run --check
 [ "$RC" = 0 ] && ok "--check passes after migrating from leaf agent setup's files" || bad "--check passes after migrating from leaf agent setup's files"
 
-# --- files that aren't Leaf's or ours ------------------------------------------------
 fresh with-leaf; printf '// my own leaf tools\n' > "$UP"; before="$(tree)"
 run --apply
 [ "$RC" = 1 ] && has "not the file leaf agent setup writes" && [ "$(tree)" = "$before" ] \
@@ -162,7 +151,6 @@ run --apply
 run --apply --force
 [ "$RC" = 0 ] && all_skills_installed && ok "--apply --force replaces an edited skill" || bad "--apply --force replaces an edited skill"
 
-# --- only Leaf's exact opening comment block marks its own leaf-margin.ts ---------------
 not_leafs() {  # not_leafs <name> <content>: --apply --force refuses it and leaves it as it was
   fresh with-leaf; printf '%s' "$2" > "$UP"; before="$(tree)"
   run --apply --force
@@ -191,7 +179,6 @@ export default function (pi) {}
 "
 not_leafs "Leaf's block with CRLF line ends" "$(printf '%s' "$UPSTREAM_TEXT" | sed 's/$/\r/')"
 
-# --- profile paths ------------------------------------------------------------------------
 fresh with-leaf; mkdir -p "$H/rel/extensions"; before="$(tree)"
 TEST_AGENT_DIR="rel" run --apply
 [ "$RC" = 1 ] && has "PI_CODING_AGENT_DIR must be an absolute path" && [ "$(tree)" = "$before" ] && [ ! -e "$CALLS" ] \
@@ -218,19 +205,16 @@ backup="$(find "$H/.local/state/dotfiles/leaf-backups" -mindepth 1 -maxdepth 1 -
   && ok "skill backups go to skills/<name>/SKILL.md in the backup directory" \
   || bad "skill backups go to skills/<name>/SKILL.md in the backup directory"
 
-# --- docs say what the tools do ------------------------------------------------------------
 sed -n '/^## Updating the pin/,/^## /p' "$ROOT/docs/leaf.md" | grep -Fq './dot leaf pi --apply --force' \
   && ok "docs/leaf.md: after a pin bump, review the skill drift, then ./dot leaf pi --apply --force" \
   || bad "docs/leaf.md: after a pin bump, review the skill drift, then ./dot leaf pi --apply --force"
 if grep -n 'not even temp files\|not even transient temp files' "$ROOT/README.md" "$ROOT/AGENTS.md" "$ROOT/scripts/update.sh"; then
   bad "README, AGENTS and update.sh no longer claim ./dot update --dry-run writes no temp files at all"
 else ok "README, AGENTS and update.sh no longer claim ./dot update --dry-run writes no temp files at all"; fi
-# update applies the Pi baseline into ~/.pi; only the Leaf checks promise not to write there.
 if tr '\n' ' ' < "$ROOT/README.md" | tr -s ' ' | grep -Eq 'update never installs or replaces rexboard or Leaf, or writes into'; then
   bad "README limits the no-writes-into-~/.pi promise to the Leaf checks"
 else ok "README limits the no-writes-into-~/.pi promise to the Leaf checks"; fi
 
-# --- links and odd files are refused -----------------------------------------------------
 refused() {  # refused <name> <setup-fn>: --apply --force fails and the outside file is untouched
   fresh with-leaf; printf 'outside\n' > "$TMP/outside"; mkdir -p "$TMP/outside-dir"
   "$2" || die "setup $1"
@@ -255,7 +239,6 @@ refused "a symlinked ~/.agents" l_agents
 refused "a symlinked extensions directory" l_ext_dir
 refused "a directory where the extension goes" d_ext
 
-# --- the pinned binary ---------------------------------------------------------------------
 fresh with-leaf; printf '\n# tampered\n' >> "$H/.local/bin/leaf"; before="$(tree)"
 run --apply
 [ "$RC" = 1 ] && has "not the pinned leaf" && [ "$(tree)" = "$before" ] && [ ! -e "$CALLS" ] \
@@ -266,7 +249,6 @@ fresh with-leaf; STUB_OS=Linux STUB_ARCH=x86_64 run --apply
 fresh with-leaf; STUB_OS=Linux STUB_ARCH=aarch64 run --apply
 [ "$RC" = 1 ] && has "no pinned leaf build" && ok "an unpinned platform is refused" || bad "an unpinned platform is refused"
 
-# --- PI_CODING_AGENT_DIR -----------------------------------------------------------------------
 fresh with-leaf; mkdir -p "$H/pi-other"
 TEST_AGENT_DIR="$H/pi-other" run --apply
 [ "$RC" = 0 ] && cmp -s "$H/pi-other/extensions/leaf-review-tools.ts" "$TEMPLATE" && [ ! -e "$EXT" ] \

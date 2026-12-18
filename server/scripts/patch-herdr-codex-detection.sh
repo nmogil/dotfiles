@@ -1,13 +1,4 @@
 #!/bin/bash
-# Patch Herdr's cached Codex detection manifest so the Codex
-# "Update available ... Press enter to continue" and
-# "Hooks need review ... press enter to confirm" screens classify as
-# blocked (needs attention) instead of idle.
-#
-# Idempotent — safe to re-run any time. Note: Herdr overwrites this cache
-# when it refreshes remote manifests (e.g. `herdr server
-# update-agent-manifests`), so re-run this script after an update if the
-# rules disappear upstream.
 set -euo pipefail
 
 MANIFEST="$HOME/.local/state/herdr/agent-detection/remote/codex.toml"

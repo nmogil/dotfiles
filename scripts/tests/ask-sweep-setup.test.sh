@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# setup-ask-sweep.sh: temp HOME, stub systemctl. Never touches the real
-# systemd user manager.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SETUP="$ROOT/scripts/setup-ask-sweep.sh"
@@ -40,12 +38,10 @@ set +e; out="$(bash "$SETUP" --apply 2>&1)"; rc=$?; set -e
 cat > "$XDG_CONFIG_HOME/ask-sweep/config.json" <<JSON
 {"lanes": [{"name": "a", "asks": "$T/_asks.md", "pm_inbox": null}]}
 JSON
-# A failed first run must leave the timer off.
 STUB_FAIL_START=1 bash "$SETUP" --apply >/dev/null 2>&1 && fail "--apply passed with a failed first run"
 grep -qx -- "--user enable --now ask-sweep.timer" "$STUB_LOG" && fail "timer enabled after a failed first run"
 bash "$SETUP" --apply >/dev/null || fail "--apply failed"
 cmp -s "$ROOT/scripts/ask-sweep.py" "$HOME/.local/bin/ask-sweep" || fail "script not installed"
-# The installed copy finds rex-status-board next to it.
 "$HOME/.local/bin/ask-sweep" --config "$XDG_CONFIG_HOME/ask-sweep/config.json" --check-config >/dev/null || fail "installed copy can't load"
 [ -x "$HOME/.local/bin/ask-sweep" ] || fail "script not executable"
 cmp -s "$ROOT/templates/ask-sweep/ask-sweep.timer" "$XDG_CONFIG_HOME/systemd/user/ask-sweep.timer" || fail "timer not installed"

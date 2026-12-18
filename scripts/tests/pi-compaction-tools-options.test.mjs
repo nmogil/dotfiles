@@ -1,8 +1,4 @@
 #!/usr/bin/env node
-// Hermetic tests for scripts/tests/pi-compaction-tools.test.mjs CLI/env binary
-// resolution, wrapper compatibility, and skipping absent new Codex models on
-// supported older Pi catalogs. Uses a temp fake Pi package; no real Pi or
-// network required.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';

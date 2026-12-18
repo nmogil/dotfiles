@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# Install rex-safe-upgrade and the Pi pane recorder it depends on.
-# See docs/rex-safe-upgrade.md.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
@@ -9,11 +7,8 @@ tool_dst="$HOME/.local/bin/rex-safe-upgrade"
 ext_src="$ROOT/templates/pi-rex/rex-pane-session.ts"
 ext_dst="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/extensions/rex-pane-session.ts"
 
-# Line number and full text of the "Managed by dotfiles: <path>" header line.
 marker_of() { grep -n -m1 'Managed by dotfiles: ' "$1"; }
 
-# Replace a file only if it is missing, identical, or an earlier copy we
-# installed (same marker line). Anything else is left alone.
 replaceable() {
   local src="$1" dst="$2"
   [ ! -e "$dst" ] || cmp -s "$src" "$dst" || [ "$(marker_of "$dst")" = "$(marker_of "$src")" ] && return 0

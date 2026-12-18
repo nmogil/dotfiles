@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Opt-in, remote-scoped Git identity guard. Requires Git >= 2.36, Python >= 3.9."""
 import fnmatch
 import json
 import os
@@ -60,8 +59,6 @@ def load_policy(path=POLICY):
         if not isinstance(rule['patterns'], list) or not rule['patterns']:
             raise ValueError('patterns must be a nonempty list')
         for pattern in rule['patterns']:
-            # Deliberately constrain to one trailing wildcard: Git wildmatch
-            # and Python fnmatch then agree for our remote-prefix use case.
             if not isinstance(pattern, str) or not pattern.endswith('/*') or any(
                     c in pattern[:-1] for c in '*?[]\\\n\r\t"'):
                 raise ValueError('patterns must be remote prefixes ending /*')
@@ -110,7 +107,7 @@ def hook(name, args):
             for line in (data or b'').decode().splitlines():
                 local_ref, sha, remote_ref, remote_sha = line.split()
                 if set(sha) == {'0'}:
-                    continue  # deletion, not a deployment-triggering commit
+                    continue
                 commit = git('rev-parse', '--verify', f'{sha}^{{commit}}', optional=True)
                 if not commit:
                     raise ValueError('cannot verify pushed object as a commit')
@@ -118,7 +115,6 @@ def hook(name, args):
                 if author != rule['email']:
                     raise ValueError(f'pushed tip {commit[:12]} author is not '
                                      f'{rule["email"]}; stop and review attribution')
-    # Preserve normal repo-local hooks, including linked-worktree common hooks.
     common = Path(git('rev-parse', '--git-common-dir')).resolve()
     original = common / 'hooks' / name
     if original.is_file() and os.access(original, os.X_OK):
@@ -138,8 +134,6 @@ def install(source):
     if any(os.environ.get(k) for k in ('GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM',
                                        'GIT_CONFIG_COUNT')):
         raise ValueError('install requires standard Git config paths (clear overrides)')
-    # Include expansion is opt-in when --global/--system is specified. Check
-    # every applicable value, not just the winning value, before replacing it.
     hook_values = []
     for scope in (('--global',), ('--system',), ()):
         hook_values.extend(git('config', *scope, '--includes', '--get-all',
@@ -153,8 +147,6 @@ def install(source):
         raise ValueError(f'refusing to overwrite unmanaged {INCLUDE}')
     if POLICY.exists() and not BASE.exists():
         raise ValueError(f'existing policy {POLICY} requires review')
-    # Stage generated files before changing live includes; private identities
-    # stay outside the public source. Existing files get a rollback snapshot.
     with tempfile.TemporaryDirectory(prefix='identity-guard-stage-') as tmp:
         stage = Path(tmp)
         includes = MARKER

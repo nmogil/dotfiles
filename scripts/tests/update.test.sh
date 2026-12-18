@@ -1,9 +1,4 @@
 #!/usr/bin/env bash
-# Tests for `./dot update` (scripts/update.sh). Everything runs against
-# temporary git repos, a temporary HOME, and a stub `dot` that records which
-# subcommands update.sh invokes. No live config, network, Pi, or Rex is used.
-# update.sh runs under the same bash as this suite ($BASH), so running the
-# suite with /bin/bash on macOS covers bash 3.2.
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -14,14 +9,11 @@ ok()  { printf 'ok   %s\n' "$1"; pass=$((pass+1)); }
 bad() { printf 'FAIL %s\n' "$1"; fail=$((fail+1)); [ -f "$OUT" ] && sed 's/^/     | /' "$OUT"; }
 die() { printf 'FATAL fixture setup failed: %s\n' "$1" >&2; exit 2; }
 
-# Canonical temp dir: the private repo path must be canonical, and macOS
-# mktemp returns /var/... which resolves to /private/var/...
 TMP="$(mktemp -d)" || die "mktemp"
 trap 'rm -rf "$TMP"' EXIT
 TMP="$(cd "$TMP" && pwd -P)" || die "canonical TMP"
 OUT="$TMP/out"
 
-# --- isolated environment -----------------------------------------------------
 unset DOTFILES_LOCAL_ENV XDG_CONFIG_HOME NO_COLOR REX_BIN REX_BIN_DIR \
   DOTFILES_PI_CONFIG_DIR DOTFILES_PI_SCAFFOLD_DIR DOTFILES_PRIVATE_REMOTE DOTFILES_REX_OVERLAY_DIR \
   GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_CONFIG \
@@ -32,8 +24,6 @@ export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.invalid
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 mkdir -p "$HOME" "$TMP/bin" "$TMP/gitstub" || die "mkdir"
 
-# --- stubs -------------------------------------------------------------------
-# uname: lets a test choose the OS update.sh sees; everything else is real.
 REAL_UNAME="$(command -v uname)" || die "uname"
 cat > "$TMP/bin/uname" <<EOF || die "uname stub"
 #!/bin/sh
@@ -42,14 +32,6 @@ exec "$REAL_UNAME" "\$@"
 EOF
 chmod +x "$TMP/bin/uname" || die "chmod"
 printf '#!/bin/sh\nexit 0\n' > "$TMP/bin/rex" && chmod +x "$TMP/bin/rex" || die "rex stub"
-# pi: a global npm install stub: $TMP/pinpm/bin/pi -> ../lib/node_modules/<pkg>/
-# dist/cli.js, version in the package's package.json (pi_pkg_version sets it;
-# 1.6.0 after fresh). EVERY launch is logged to $PI_LAUNCHES, so a test can
-# prove a run never started Pi. `pi update` is also logged to $STUB_LOG (with
-# its working directory), moves to $STUB_PI_LATEST when that differs, fails
-# with STUB_PI_UPDATE_FAIL, exits 0 without updating or confirming with
-# STUB_PI_UNCONFIRMED, and appends to the file $STUB_PI_DIRTY (simulating a
-# checkout that changes while it runs). use_pi swaps in a non-npm stub or none.
 PI_PREFIX="$TMP/pinpm"
 PI_PKG="$PI_PREFIX/lib/node_modules/@earendil-works/pi-coding-agent"
 PI_LAUNCHES="$TMP/pi.launches"
@@ -102,8 +84,6 @@ pi_pkg_version 1.6.0
 use_pi npm
 export PATH="$PI_PREFIX/bin:$TMP/bin:$PATH"
 
-# git wrapper (on PATH only while update.sh runs): logs every invocation to
-# $STUB_GIT_LOG and fails the subcommand named by $STUB_GIT_FAIL.
 REAL_GIT="$(command -v git)" || die "git"
 cat > "$TMP/gitstub/git" <<EOF || die "git stub"
 #!/bin/sh
@@ -120,17 +100,6 @@ exec "$REAL_GIT" "\$@"
 EOF
 chmod +x "$TMP/gitstub/git" || die "chmod"
 
-# Stub `dot`: records argv (and, for Pi commands, the DOTFILES_PI_CONFIG_DIR it
-# was given), prints output shaped like the real commands, and fails when its
-# argv starts with $STUB_FAIL. For `pi config apply` the --protect-local /
-# --previous-bundle guard flags are logged separately to $STUB_LOG.guard
-# ("unguarded", "protect none", or "protect <previous manifest.json>") and
-# the previous bundle's path to $STUB_LOG.prevpath; with STUB_LOCAL_CHANGE a
-# guarded apply reports a local change and exits 3. STUB_REX_REPLACE makes the
-# Rex preview report a differing file; STUB_REAL_REX runs the real
-# scripts/setup-rex-config.sh instead, and STUB_REAL_PI the real
-# scripts/sync-pi-config.sh (with the stub `pi` above). STUB_TMP_WATCH: record what exists in
-# that directory at each call.
 STUB_DOT="$TMP/stub-dot"
 cat > "$STUB_DOT" <<'EOF' || die "dot stub"
 #!/usr/bin/env bash
@@ -223,18 +192,12 @@ esac
 EOF
 chmod +x "$STUB_DOT" || die "chmod"
 
-# --- fixtures ----------------------------------------------------------------
-# Any fixture failure aborts the whole suite: a half-built fixture would make
-# later assertions meaningless.
 git_q() { git -c init.defaultBranch=main "$@" >/dev/null 2>&1 || die "git $*"; }
 
-# Remotes live under an "owner" directory so the default companion-remote rule
-# (same owner as the public origin, repo dotfiles-private) applies to them.
 PUB_URL="$TMP/remotes/owner/dotfiles.git"
 PRIV_URL="$TMP/remotes/owner/dotfiles-private.git"
 PUB_KEY="$TMP/remotes/owner/dotfiles" PRIV_KEY="$TMP/remotes/owner/dotfiles-private"
 
-# new_remote <url> <seed> <populate-fn>: bare origin + seeded content on main.
 new_remote() {
   local url="$1" seed="$2" populate="$3"
   git_q init --bare "$url"
@@ -262,7 +225,6 @@ populate_private() {
     && echo '{"piVersion":"1.6.0"}' > pi-config/manifest.json \
     && printf 'secret.local\n' > .gitignore
 }
-# commit_upstream <seed-name> <fn>: run fn in the seed clone, commit, push.
 commit_upstream() {
   (cd "$TMP/seed-$1" && "$2") || die "upstream change in $1"
   git_q -C "$TMP/seed-$1" add -A
@@ -293,8 +255,6 @@ fresh() {  # rebuild remotes + clones for one scenario
   use_pi npm
 }
 
-# run_update [args...]: run the copied update.sh from the fake public repo
-# under this suite's bash, with the git wrapper on PATH.
 run_update() {
   (cd "$TMP/public" && PATH="$TMP/gitstub:$PATH" STUB_LOG="$TMP/calls" STUB_GIT_LOG="$TMP/gitlog" \
     STUB_UNAME="${STUB_UNAME:-Darwin}" REX_BIN="${TEST_REX_BIN-$TMP/bin/rex}" \
@@ -312,11 +272,8 @@ TAB="$(printf '\t')"
 reset_calls() { : > "$TMP/calls" && : > "$TMP/gitlog" && rm -f "$TMP"/calls.* || die "reset calls"; }
 APPLIED_STATE_REL=".local/state/dotfiles/pi-config-applied"
 applied_state() { cat "$HOME/$APPLIED_STATE_REL" 2>/dev/null; }
-# snapshot <repo>: checksum of every file under .git (objects, refs, index,
-# FETCH_HEAD, logs) so a test can prove a run wrote nothing to the repo.
 snapshot() { (cd "$1/.git" && find . -type f | LC_ALL=C sort | while IFS= read -r f; do cksum "$f"; done); }
 
-# --- 1: help and argument errors ---------------------------------------------
 fresh
 run_update --help
 [ "$RC" = 0 ] && has "Usage: ./dot update" && has "--dry-run" && has "--fetch" && has "--yes" \
@@ -333,7 +290,6 @@ run_update --internal-apply-phase --dry-run
 [ "$RC" = 2 ] && [ ! -s "$TMP/calls" ] \
   && ok "--internal-apply-phase with --dry-run exits 2" || bad "--internal-apply-phase with --dry-run exits 2"
 
-# --- 2: real run fast-forwards both repos and applies in order -----------------
 fresh; push_upstream public; push_upstream private; push_upstream private
 run_update
 expected_calls="pi-cli update --self --no-approve @ $HOME
@@ -378,7 +334,6 @@ has "3 managed files; 1 differ" && has "    drift  .pi/agent/example.ts" && ! ha
   || bad "step output is summarized and indented, not dumped raw"
 grep -q $'\033' "$OUT" && bad "no color when stdout is not a TTY" || ok "no color when stdout is not a TTY"
 
-# --- 3: dry-run is read-only; --fetch refreshes remote-tracking refs only -----------
 fresh; push_upstream public; push_upstream private
 before_pub="$(snapshot "$TMP/public")"; before_priv="$(snapshot "$TMP/private")"
 run_update --dry-run
@@ -423,7 +378,6 @@ if [ "$RC" = 0 ] && has "dotfiles: 1 commit behind" && has "dotfiles-private: 1 
   ok "--dry-run --fetch refreshes remote-tracking refs only; HEAD and worktree untouched"
 else bad "--dry-run --fetch refreshes remote-tracking refs only; HEAD and worktree untouched"; fi
 
-# --- 4: fast-forward safety ------------------------------------------------------
 fresh; push_upstream private
 echo local-edit >> "$TMP/private/pi-config/manifest.json"
 before_priv="$(head_of "$TMP/private")"
@@ -444,7 +398,6 @@ if has "! dotfiles-private" && has "uncommitted or untracked changes" \
   ok "untracked (non-ignored) files make a repo dirty"
 else bad "untracked (non-ignored) files make a repo dirty"; fi
 
-# An ignored local file that an incoming commit would track must survive.
 add_secret() { echo upstream-version > secret.local && git add -f secret.local; }
 fresh; commit_upstream private add_secret
 echo LOCAL-SECRET > "$TMP/private/secret.local"
@@ -489,7 +442,6 @@ if [ "$RC" = 0 ] && has "diverged" && [ "$(head_of "$TMP/private")" = "$before_p
   ok "diverged repo is skipped with a warning and left untouched"
 else bad "diverged repo is skipped with a warning and left untouched"; fi
 
-# --- 5: binding the private repo -------------------------------------------------
 fresh
 write_local_env "DOTFILES_PI_SCAFFOLD_DIR=\"$TMP/missing/pi-scaffold\""
 run_update
@@ -567,7 +519,6 @@ if [ "$RC" = 0 ] && has "dotfiles-private: not configured" && [ "$(head_of "$TMP
   ok "private repo is not inferred from DOTFILES_PI_CONFIG_DIR alone; Pi apply is skipped"
 else bad "private repo is not inferred from DOTFILES_PI_CONFIG_DIR alone; Pi apply is skipped"; show_calls; fi
 
-# --- 6: writes are gated on repo outcomes ------------------------------------------
 fresh; push_upstream private
 echo local-edit >> "$TMP/private/pi-config/manifest.json"
 run_update
@@ -607,7 +558,6 @@ run_update
   && ok "fetch failure is reported, exits 1, and skips dependent applies" \
   || bad "fetch failure is reported, exits 1, and skips dependent applies"
 
-# After fast-forwarding a new updater, the NEW updater runs the apply phase.
 new_updater() {
   printf '%s\n' 'echo "NEW-UPDATER-RAN $*"' > "$TMP/marker" \
     && awk -v m="$(cat "$TMP/marker")" '{print} $0 == "section \"Pi config\"" {print m}' \
@@ -623,7 +573,6 @@ if [ "$RC" = 0 ] && has "NEW-UPDATER-RAN --internal-apply-phase" \
   ok "an upstream change to the updater re-execs the new updater for the apply phase only"
 else bad "an upstream change to the updater re-execs the new updater for the apply phase only"; show_calls; fi
 
-# --- 6a: installed packages get the restart + live status check reminder ------
 fresh
 STUB_PI_LATEST=1.6.0 STUB_PACKAGES_INSTALLED=1 run_update
 if [ "$RC" = 0 ] && has "restart Pi sessions to load package changes" && has "./dot rex status-smoke"; then
@@ -635,7 +584,6 @@ if [ "$RC" = 0 ] && ! has "load package changes" && ! has "status-smoke"; then
   ok "packages: nothing installed prints no reminders"
 else bad "packages: nothing installed prints no reminders"; show_calls; fi
 
-# --- 6b: the Pi CLI is updated first, independently of the repos -----------------
 fresh
 STUB_PI_LATEST=1.6.1 run_update
 if [ "$RC" = 0 ] && has "✓ Pi CLI — 1.6.0 → 1.6.1" && has "running Pi sessions keep 1.6.0 until restarted" \
@@ -680,7 +628,6 @@ if [ "$RC" = 0 ] && has "- Pi CLI: not updated — $PI_PREFIX/bin/pi is not a gl
   ok "Pi CLI: skipped (never run) when pi is not the npm package layout"
 else bad "Pi CLI: skipped (never run) when pi is not the npm package layout"; show_calls; fi
 
-# Pi absent: PATH without any pi at all (so a real one can never be reached).
 fresh; use_pi none
 NO_PI_PATH=""
 old_ifs="$IFS"; IFS=:
@@ -707,7 +654,6 @@ if [ "$RC" = 0 ] && has "! Pi CLI — 1.6.0 unchanged" && ! has "(latest)" \
   ok "Pi CLI: a zero exit that leaves the version unchanged without confirming it is 'unchanged', not 'latest'"
 else bad "Pi CLI: a zero exit that leaves the version unchanged without confirming it is 'unchanged', not 'latest'"; show_calls; fi
 
-# A relative PATH entry: the result must not be verified here and run elsewhere.
 fresh
 PATH="../pinpm/bin:$PATH" run_update
 if [ "$RC" = 0 ] && has "- Pi CLI: not updated — ../pinpm/bin/pi" && ! grep -q '^pi-cli' "$TMP/calls" \
@@ -723,9 +669,6 @@ if [ "$RC" = 0 ] && has "- Pi CLI: installed version unavailable" && has "the ve
   ok "Pi CLI: --dry-run with an unreadable Pi version says the gate could not be previewed (no Pi launch)"
 else bad "Pi CLI: --dry-run with an unreadable Pi version says the gate could not be previewed (no Pi launch)"; fi
 
-# Only a verified @earendil-works/pi-coding-agent manifest counts: a package.json
-# naming another package, or a missing/unparsable one, is not the supported
-# install, so Pi is never launched (real run or dry run).
 not_pi_manifest() {
   case "$1" in
     other-name) printf '{\n\t"name": "evil-package",\n\t"version": "1.6.0"\n}\n' > "$PI_PKG/package.json" ;;
@@ -744,9 +687,6 @@ for manifest in other-name missing unparsable; do
   done
 done
 
-# Only a POSITIVELY verified global npm install may run pi update --self: when
-# the verifier itself cannot run (python3 missing: 127) or crashes, warn and
-# skip — never run whatever pi is on PATH.
 mkdir -p "$TMP/py127" "$TMP/pycrash" || die "mkdir"
 printf '#!/bin/sh\nexit 127\n' > "$TMP/py127/python3" || die "py127"
 printf '#!/bin/sh\necho "Traceback (most recent call last):" >&2\necho "SystemError: stub crash" >&2\nexit 1\n' \
@@ -763,7 +703,6 @@ for broken in py127 pycrash; do
     else bad "Pi CLI: verifier $broken + $kind pi: warns, never runs pi, run continues"; show_calls; fi
   done
 done
-# A verified Pi manifest with an unreadable version (2) is still a verified install.
 fresh
 pi_pkg_version 1.6
 STUB_PI_LATEST=1.6.1 run_update
@@ -776,8 +715,6 @@ PATH="$TMP/py127:$PATH" run_update --dry-run
   && ok "Pi CLI: --dry-run with a broken verifier warns and launches nothing" \
   || bad "Pi CLI: --dry-run with a broken verifier warns and launches nothing"
 
-# The checkouts are (re-)verified AFTER the long Pi/npm update, so a checkout
-# that changes while it runs is not applied from.
 fresh; push_upstream public; push_upstream private
 STUB_PI_LATEST=1.6.1 STUB_PI_DIRTY="$TMP/public/README.md" run_update
 if has "✓ Pi CLI — 1.6.0 → 1.6.1" && has "apply + packages skipped — dotfiles not verified (uncommitted changes)" \
@@ -792,10 +729,6 @@ if has "apply + packages skipped — dotfiles-private not verified (uncommitted 
   ok "Pi CLI: a private checkout that changes during the Pi update is not applied from"
 else bad "Pi CLI: a private checkout that changes during the Pi update is not applied from"; show_calls; fi
 
-# --- 7: uncaptured live Pi changes are protected ----------------------------------
-# Apply runs guarded (--protect-local) against the PREVIOUS baseline: the
-# private commit this machine last applied successfully (machine-local state
-# written only after apply AND packages succeed), copied out of git.
 new_manifest() { echo '{"piVersion":"1.6.0","rev":2}' > pi-config/manifest.json; }
 fresh
 run_update
@@ -825,9 +758,6 @@ if [ "$(cat "$TMP/calls.guard")" = 'protect {"piVersion":"1.6.0"}' ] && called "
   ok "apply is guarded against the last applied baseline (exported from git, then removed)"
 else bad "apply is guarded against the last applied baseline (exported from git, then removed)"; cat "$TMP/calls.guard"; fi
 
-# Regression: the private repo moves A -> B while Pi apply is gated off (the
-# public fetch failed). The retry must compare against A (what was applied),
-# not B (the private repo's pre-run HEAD).
 fresh; run_update
 commit_upstream private new_manifest; reset_calls
 git -C "$TMP/public" remote set-url origin "$TMP/remotes/owner/missing.git" || die "set-url"
@@ -879,9 +809,6 @@ STUB_LOCAL_CHANGE=1 run_update --dry-run
   && ok "dry-run previews the guard against the last applied baseline (and does not also say it would apply)" \
   || bad "dry-run previews the guard against the last applied baseline (and does not also say it would apply)"
 
-# End to end with the real Pi tool: a file the incoming baseline starts
-# managing, already present on this machine with different content, is a
-# local change; the same update without it installs the new file.
 SOURCE_HOME="$TMP/source-home"
 capture_source() {  # snapshot $SOURCE_HOME into the private seed's pi-config
   rm -rf pi-config && HOME="$SOURCE_HOME" python3 "$TMP/public/scripts/sync-pi-config.py" capture --apply \
@@ -893,7 +820,6 @@ real_pi_fixture() {
   echo 'export default () => 1;' > "$SOURCE_HOME/.pi/agent/extensions/a.ts" || die "a.ts"
   commit_upstream private capture_source
   git_q -C "$TMP/private" pull --ff-only
-  # This machine applied that commit (as a successful ./dot update records it).
   python3 "$TMP/public/scripts/sync-pi-config.py" apply --apply --home "$HOME" \
     --bundle "$TMP/private/pi-config" >/dev/null 2>&1 || die "initial apply"
   mkdir -p "$(dirname "$HOME/$APPLIED_STATE_REL")" \
@@ -917,8 +843,6 @@ if [ "$RC" = 0 ] && [ "$(cat "$HOME/.pi/agent/extensions/new.ts")" = 'export con
   ok "real Pi tool: the same update without a local copy installs the new file"
 else bad "real Pi tool: the same update without a local copy installs the new file"; fi
 
-# No dry-run path launches Pi (its entry point can write a compile cache or a
-# settings lock even for --version): the real sync tool reads package.json.
 fresh; real_pi_fixture
 rm -f "$PI_LAUNCHES"
 STUB_REAL_PI=1 run_update --dry-run
@@ -932,8 +856,6 @@ if [ "$RC" = 0 ] && [ "$(cat "$PI_LAUNCHES")" = "update --self --no-approve @ $H
   ok "real Pi tool: a real run launches Pi only for pi update --self"
 else bad "real Pi tool: a real run launches Pi only for pi update --self"; cat "$PI_LAUNCHES" 2>/dev/null; fi
 
-# Real Pi tool: a clean update whose apply was gated off once still applies on
-# the retry (live = A, incoming = B, last applied = A).
 fresh; real_pi_fixture
 git -C "$TMP/public" remote set-url origin "$TMP/remotes/owner/missing.git" || die "set-url"
 STUB_REAL_PI=1 run_update
@@ -946,7 +868,6 @@ if [ "$RC" = 0 ] && [ "$(cat "$HOME/.pi/agent/extensions/new.ts")" = 'export con
   ok "real Pi tool: retry after a gated apply installs the clean update"
 else bad "real Pi tool: retry after a gated apply installs the clean update"; fi
 
-# --- 8: Rex replacements need manual review ----------------------------------------
 fresh
 STUB_REX_REPLACE=1 run_update --dry-run
 if [ "$RC" = 0 ] && has "! image paste config: needs manual review (./dot rex config, then --force)" \
@@ -968,9 +889,6 @@ if [ "$RC" = 0 ] && has "! image paste config: needs manual review (./dot rex co
   ok "apply refusing a differing Rex file (older preview format) is a review warning, not a failure"
 else bad "apply refusing a differing Rex file (older preview format) is a review warning, not a failure"; show_calls; fi
 
-# --- 8b: the fetch is pinned to the verified remote and upstream branch -----------
-# A hostile configured refspec would force-update local branches, and fetch.all
-# would contact every remote; neither may take effect.
 hostile_private() {
   git_q -C "$TMP/seed-private" checkout -b keep
   (cd "$TMP/seed-private" && bump) || die "bump"
@@ -1012,7 +930,6 @@ run_update
   && ok "a missing upstream source branch fails the fetch and skips Pi apply" \
   || bad "a missing upstream source branch fails the fetch and skips Pi apply"
 
-# --- 8c: the apply-phase hand-off is re-verified, not trusted --------------------------
 forge_state() {  # a complete, correct hand-off for the current checkouts
   local pub_commit priv_commit
   pub_commit="$(head_of "$TMP/public")" || die "head"
@@ -1024,7 +941,6 @@ forge_state() {  # a complete, correct hand-off for the current checkouts
     DOT_UPDATE_PUBLIC_BEFORE="$pub_commit" DOT_UPDATE_PRIVATE_BEFORE="$priv_commit" \
     DOT_UPDATE_BUNDLE="$TMP/private/pi-config" DOT_UPDATE_COUNTS="2 0 0 0"
 }
-# fetch_like_update: what the parent updater's fetch leaves behind.
 fetch_like_update() {
   git_q -C "$1" fetch --quiet --no-tags --refmap= origin +refs/heads/main:refs/remotes/origin/main
 }
@@ -1095,7 +1011,6 @@ run_update --internal-apply-phase; unforge
 ! called "pi config apply --apply" && has "dotfiles-private not verified" \
   && ok "hand-off remote that does not match blocks Pi apply" || bad "hand-off remote that does not match blocks Pi apply"
 
-# --- 8d: the Pi baseline must come from the verified private commit ----------------
 fresh; push_upstream private
 write_local_env "DOTFILES_PI_SCAFFOLD_DIR=\"$TMP/private/pi-scaffold\"" 'DOTFILES_PI_CONFIG_DIR="../private/pi-config"'
 run_update
@@ -1139,8 +1054,6 @@ for flag in assume-unchanged skip-worktree; do
   else bad "a tracked baseline edit hidden by $flag blocks Pi apply"; fi
 done
 
-# A FIFO (git status ignores it) inside the baseline must be rejected without
-# being opened; the watchdog unblocks a reader so a regression fails, not hangs.
 fresh; push_upstream private
 mkfifo "$TMP/private/pi-config/pipe" || die "mkfifo"
 ( sleep 15; exec 3<>"$TMP/private/pi-config/pipe" ) & watchdog=$!
@@ -1153,7 +1066,6 @@ if [ "$elapsed" -lt 15 ] && ! called "pi config apply --apply" \
   ok "a FIFO inside the baseline is rejected as non-regular without hashing it"
 else bad "a FIFO inside the baseline is rejected as non-regular without hashing it"; fi
 
-# --- 8f: Rex overlay provenance ---------------------------------------------------------
 fresh; commit_upstream private add_overlay
 git_q -C "$TMP/private" pull --ff-only
 echo leftover > "$TMP/private/rex/secret.local"
@@ -1171,8 +1083,6 @@ run_update
   || bad "DOTFILES_REX_OVERLAY_DIR outside the private repo blocks Rex apply"
 
 fresh
-# A gitlink (mode 160000) under the overlay; committed without `add -A`, which
-# would drop it because no submodule is checked out.
 mkdir -p "$TMP/seed-private/rex" && echo 'return {}' > "$TMP/seed-private/rex/private.lua" || die "overlay"
 git_q -C "$TMP/seed-private" add rex/private.lua
 git_q -C "$TMP/seed-private" update-index --add --cacheinfo \
@@ -1186,7 +1096,6 @@ run_update
   && ok "a private overlay containing a submodule blocks Rex apply" \
   || bad "a private overlay containing a submodule blocks Rex apply"
 
-# --- 8g: the real Rex installer (stub rex binary) -----------------------------------------
 fresh
 STUB_REAL_REX=1 run_update
 if [ "$RC" = 0 ] && has "✓ image paste config apply" && [ -f "$HOME/.config/rex/rex-image-paste/init.lua" ] \
@@ -1208,7 +1117,6 @@ if [ "$RC" = 0 ] && has "needs manual review (./dot rex config, then --force)" &
   ok "real installer: a real run leaves a differing init.lua alone and installs nothing"
 else bad "real installer: a real run leaves a differing init.lua alone and installs nothing"; show_calls; fi
 
-# Leaf appends its managed block to the live init.lua and rewrites its open line.
 fresh
 STUB_REAL_REX=1 run_update
 leaf_block="-- >>> leaf >>>
@@ -1220,7 +1128,6 @@ dofile(\"$HOME/.config/rex/plugins/leaf/init.lua\").setup({ bin = { \"$HOME/.loc
 mkdir -p "$HOME/.config/rex/plugins/leaf" && echo 'return {}' > "$HOME/.config/rex/plugins/leaf/init.lua" || die "leaf plugin"
 printf '\n%s\n' "$leaf_block" >> "$HOME/.config/rex/init.lua" || die "leaf block"
 cp "$HOME/.config/rex/init.lua" "$TMP/leaf-init.lua" || die "leaf copy"
-# This Rex stub records every file it is asked to validate that names Leaf.
 printf '#!/bin/sh\nfor a; do f="$a"; done\n! grep -q "leaf" "$f" 2>/dev/null || echo "$f" >> "%s/rex-leaf-checks"\n' "$TMP" \
   > "$TMP/bin/rex-log" && chmod +x "$TMP/bin/rex-log" || die "rex-log"
 rm -f "$TMP/rex-leaf-checks"
@@ -1243,7 +1150,6 @@ if [ "$RC" = 0 ] && has "needs manual review" && ! called "rex config --apply" \
   ok "real installer: a Leaf block naming another leaf binary is drift that update leaves for review"
 else bad "real installer: a Leaf block naming another leaf binary is drift that update leaves for review"; show_calls; fi
 
-# --- 9: platform handling --------------------------------------------------------
 fresh
 STUB_UNAME=Linux run_update
 if [ "$RC" = 0 ] && has "skipped (Mac only)" && ! grep -q '^rex config' "$TMP/calls" \
@@ -1258,7 +1164,6 @@ TEST_REX_BIN="" STUB_UNAME=Linux run_update
   && ok "rex install check is skipped when rex-safe-upgrade is not installed" \
   || bad "rex install check is skipped when rex-safe-upgrade is not installed"
 
-# --- 9b: rexboard is checked read-only, never installed or replaced ---------------
 fresh
 run_update
 if [ "$RC" = 0 ] && has "✓ rexboard check — rexboard 0.37.0 installed with Homebrew" \
@@ -1283,7 +1188,6 @@ if [ "$RC" = 0 ] && has "! rexboard check failed (exit 1)" && [ "$(count_calls "
   ok "rexboard: --dry-run runs the same read-only check"
 else bad "rexboard: --dry-run runs the same read-only check"; fi
 
-# --- 9c: Leaf is checked read-only, never installed, replaced, or rex-installed ------
 fresh
 run_update
 if [ "$RC" = 0 ] && has "✓ leaf check — leaf at /x/leaf matches the pinned 0.21.1 build." \
@@ -1303,7 +1207,6 @@ if [ "$RC" = 0 ] && has "! leaf check failed (exit 1)" && has "not on the defaul
   ok "leaf: not resolving on the Linux default PATH is a warning and changes nothing"
 else bad "leaf: not resolving on the Linux default PATH is a warning and changes nothing"; fi
 
-# --- 9d: Leaf's Pi integration is checked read-only, never applied -----------------
 fresh
 run_update
 if [ "$RC" = 0 ] && has "✓ leaf pi check — leaf pi: extension and skills match" \
@@ -1322,7 +1225,6 @@ if [ "$RC" = 0 ] && has "! leaf pi check failed (exit 1)" && has "leaf pi: drift
   ok "leaf pi: drift is a warning, in --dry-run too, and nothing is applied"
 else bad "leaf pi: drift is a warning, in --dry-run too, and nothing is applied"; fi
 
-# --- 10: failures ------------------------------------------------------------------
 fresh
 STUB_FAIL="pi config packages --apply" run_update
 if [ "$RC" = 1 ] && has "✗" && has "    stub failure for: pi config packages --apply" \
@@ -1336,15 +1238,12 @@ STUB_FAIL="pi config apply --apply" run_update
   && ok "Pi packages/check are skipped after a failed apply" \
   || bad "Pi packages/check are skipped after a failed apply"
 
-# --- 11: color only on a TTY and never with NO_COLOR ---------------------------------
 fresh
 pty_run() {
   (cd "$TMP/public" && STUB_LOG="$TMP/calls" STUB_UNAME=Darwin REX_BIN="$TMP/bin/rex" TERM=xterm \
     python3 "$TMP/pty-run.py" "$BASH" scripts/update.sh --dry-run) > "$OUT" 2>&1 < /dev/null
   RC=$?
 }
-# Run a command on a pseudo-terminal and copy its output (pty.spawn hangs at
-# EOF on macOS Python 3.9, so read until EOF/EIO explicitly).
 cat > "$TMP/pty-run.py" <<'PY' || die "pty helper"
 import os, pty, sys
 pid, fd = pty.fork()
@@ -1368,7 +1267,6 @@ NO_COLOR=1 pty_run
 [ "$RC" = 0 ] && has "Summary:" && ! grep -q $'\033\[' "$OUT" \
   && ok "NO_COLOR disables color on a TTY" || bad "NO_COLOR disables color on a TTY"
 
-# --- 12: the real `dot` dispatches to update.sh --------------------------------------
 "$ROOT/dot" update --help > "$OUT" 2>&1 && has "Usage: ./dot update" \
   && ok "./dot update dispatches to scripts/update.sh" || bad "./dot update dispatches to scripts/update.sh"
 "$ROOT/dot" help > "$OUT" 2>&1 && has "update" && grep -Eq '^  update ' "$OUT" \

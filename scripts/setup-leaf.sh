@@ -1,34 +1,4 @@
 #!/usr/bin/env bash
-# setup-leaf.sh — install/check Leaf, a terminal document and diff reader with
-# a Rex command-palette plugin (https://github.com/DeepanshuMishraa/leaf, MIT).
-# See docs/leaf.md.
-#
-#   Both platforms: the release pinned in config/leaf/release.pins (macOS
-#          Apple Silicon, Linux x86_64), archive and binary checksum-verified,
-#          installed to ~/.local/bin/leaf. Not Homebrew: Homebrew refuses
-#          third-party-tap installs on these Macs while their command line
-#          tools are out of date.
-#   Linux: `leaf` must also resolve on the default PATH. Leaf's Rex plugin runs
-#          `sh -c 'command -v leaf'` on a remote host and, when that misses,
-#          builds Leaf with `cargo install leaf-reader`. Only as root, --apply
-#          makes /usr/local/bin/leaf a direct link to ~/.local/bin/leaf, and
-#          only when every path involved is root-owned and writable by root
-#          alone (see leaf_accepted). Other users get ~/.local/bin only.
-#   macOS: --apply runs `leaf rex install` (Leaf's block in the Rex config,
-#          kept by ./dot rex config) only when there is no Leaf marker at all
-#          (scripts/lib/leaf-rex-block.pl decides) and every path Leaf writes
-#          is a plain file or directory.
-#
-# Checks are read-only and never run leaf. Nothing here runs `leaf agent
-# setup`, which edits other agents' hook configs.
-#
-# Exit codes: 0 ok; 1 problem (differs, failed, refused); 2 usage;
-# 3 (--check only) leaf is not installed.
-#
-# DOTFILES_LEAF_LINK_DIR (default /usr/local/bin), DOTFILES_LEAF_DEFAULT_PATH
-# (default: Debian/Ubuntu's PATH for root, without games or snap) and
-# DOTFILES_LEAF_TRUSTED_UID (an owner trusted like root; unset by default)
-# exist for the tests.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PINS="$ROOT/config/leaf/release.pins"
@@ -63,7 +33,6 @@ esac
 say() { printf '%s\n' "$*"; }
 die() { printf 'leaf: %s\n' "$*" >&2; exit 1; }
 
-# Temporary paths, removed on every exit.
 WORK="" STAGE=""
 cleanup() {
   if [ -n "$STAGE" ]; then rm -f -- "$STAGE"; fi
@@ -71,7 +40,6 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# pin <KEY>: the value of KEY=value in release.pins. Read as data, never sourced.
 pin() {
   local value
   [ -f "$PINS" ] || die "missing $PINS"
@@ -84,8 +52,6 @@ sha256_of() {
   if command -v sha256sum >/dev/null 2>&1; then sha256sum -- "$1"; else shasum -a 256 -- "$1"; fi | cut -d' ' -f1
 }
 
-# dst_state: sets STATE to missing|match|noexec|differs and DST_SHA; dies on a
-# symlink or a non-regular file. Never runs the file.
 dst_state() {
   DST_SHA=""
   if [ -L "$DST" ]; then
@@ -102,9 +68,6 @@ dst_state() {
   fi
 }
 
-# --------------------------------------------------------------- the binary
-# binary_step: check or install ~/.local/bin/leaf. Returns 3 from --check when
-# it is missing; dies when --apply can't install it.
 binary_step() {
   local url archive archive_sha member got decided before backup onpath
   VERSION="$(pin LEAF_VERSION)"
@@ -154,7 +117,6 @@ binary_step() {
   esac
   decided="$STATE" before="$DST_SHA"
 
-  # Download and verify everything before touching the destination.
   WORK="$(mktemp -d)" || die "couldn't make a temporary directory"
   curl -fsSL --proto '=https,file' --retry 2 -o "$WORK/$archive" "$url/$archive" || die "could not download $url/$archive"
   got="$(sha256_of "$WORK/$archive")"
@@ -166,7 +128,6 @@ binary_step() {
   got="$(sha256_of "$WORK/x/$member")"
   [ "$got" = "$BINARY_SHA" ] || die "binary checksum mismatch for $member (got $got); nothing installed"
 
-  # The destination must still be what we decided on before the download.
   dst_state
   if [ "$STATE" != "$decided" ] || [ "$DST_SHA" != "$before" ]; then
     die "$DST changed while the release downloaded; nothing installed. Rerun to review it."
@@ -185,13 +146,11 @@ binary_step() {
   [ "$(sha256_of "$STAGE")" = "$BINARY_SHA" ] || die "the staged binary doesn't match the pin; nothing installed"
 
   if [ "$decided" = missing ]; then
-    # link(2) fails if anything exists at DST, so nothing is ever overwritten.
     link "$STAGE" "$DST" 2>/dev/null || die "$DST appeared while installing; it was not overwritten"
     rm -f -- "$STAGE"
   else
     dst_state
     [ "$STATE" = differs ] && [ "$DST_SHA" = "$before" ] || die "$DST changed while installing; nothing replaced"
-    # rename(2) replaces exactly DST: it never writes into a directory or through a link.
     perl -e 'rename($ARGV[0], $ARGV[1]) or die "$!\n"' "$STAGE" "$DST" || die "couldn't replace $DST"
   fi
   STAGE=""
@@ -200,15 +159,10 @@ binary_step() {
   case ":$PATH:" in *":$BIN_DIR:"*) ;; *) say "note: $BIN_DIR is not on this shell's PATH (.zshrc adds it)" ;; esac
 }
 
-# ------------------------------------- which leaf a lookup finds, and is it ours
-# leaf_lookup <PATH>: what Leaf's remote bootstrap would run with that PATH:
-# `command -v leaf` in sh, which skips directories, dangling links and cycles.
 leaf_lookup() {
   env -i PATH="$1" /bin/sh -c 'command -v leaf' 2>/dev/null || true
 }
 
-# root_only <absolute path>: it and every directory above it are owned by a
-# trusted uid (root), writable by no one else, and not links.
 # shellcheck disable=SC2016
 ROOT_ONLY_PERL='
 use strict; use warnings; use File::Basename qw(dirname);
@@ -228,11 +182,6 @@ root_only() {
   perl -e "$ROOT_ONLY_PERL" "$1" $TRUSTED_UIDS
 }
 
-# leaf_accepted <path>: the one rule for "this leaf is ours", used for both the
-# PATH shadow check and root's default PATH. Either the path is ~/.local/bin/leaf
-# itself (not a link), or, on Linux, it is /usr/local/bin/leaf as a direct link
-# whose text is exactly ~/.local/bin/leaf's absolute path, to a regular file
-# matching the pin, with the link's directory and the target root-only.
 leaf_accepted() {
   local found="$1"
   if [ ! -L "$found" ] && [ "$found" -ef "$DST" ]; then return 0; fi
@@ -241,7 +190,6 @@ leaf_accepted() {
     && [ "$(sha256_of "$DST")" = "$BINARY_SHA" ] && root_only "$DST" && root_only "$LINK_DIR"
 }
 
-# ------------------------------------------------- Linux: the default PATH
 linux_path_step() {
   local found hint
   hint="Leaf's Rex plugin would fall back to cargo install leaf-reader (a Rust build) on this host"
@@ -276,8 +224,6 @@ linux_path_step() {
     say "would link $LINK -> $DST (default PATH)"
     return 0
   fi
-  # symlink(2) fails if anything is at $LINK, even a directory or a broken link,
-  # so nothing is overwritten and no link lands inside a directory.
   perl -e 'symlink($ARGV[0], $ARGV[1]) or die "$!\n"' "$DST" "$LINK" \
     || die "couldn't link $LINK -> $DST (something is already there; not touching it)"
   found="$(leaf_lookup "$DEFAULT_PATH")"
@@ -288,7 +234,6 @@ linux_path_step() {
   say "linked $LINK -> $DST so leaf resolves on the default PATH."
 }
 
-# ----------------------------------------------- macOS: Rex command palette
 rex_cli() {
   local bundled="$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex"
   if [ -n "${REX_BIN:-}" ]; then [ -x "$REX_BIN" ] && printf '%s' "$REX_BIN"; return 0; fi
@@ -297,12 +242,8 @@ rex_cli() {
   if [ -x "$bundled" ]; then printf '%s' "$bundled"; fi
 }
 
-# nlink <path>: its hard link count, without following a link.
 nlink() { perl -e 'my @st = lstat($ARGV[0]) or exit 1; print $st[3]' "$1"; }
 
-# leaf_write_problem <config> <plugin>: the first reason `leaf rex install`
-# must not write these paths, or nothing. Leaf writes them with plain writes
-# that follow links and creates missing directories.
 leaf_write_problem() {
   local config="$1" plugin="$2" dir p
   dir="$(dirname "$config")"

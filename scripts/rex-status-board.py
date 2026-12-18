@@ -70,7 +70,7 @@ DEFAULT_STATE_DIR = Path.home() / ".local/state/board"
 LOG_MAX_BYTES = 1_000_000
 STATE_KEEP_DAYS = 7
 MARKER_READ_BYTES = 4096
-STATE_VERSION = 2   # bump when the screen hash changes, so old hashes aren't read as changes
+STATE_VERSION = 2
 
 STATE_BLOCKED = "Blocked"
 PROMPT_KINDS = {"question": "a question", "permission": "a permission prompt", "auth": "a sign-in"}
@@ -88,14 +88,12 @@ STATE_ORDER = {STATE_BLOCKED: 0, STATE_WAITING: 1, STATE_STALLED: 2, STATE_WORKI
 ASK_STATUSES = ("open", "answered", "defaulted", "dropped")
 TASK_ID_RE = re.compile(r"^([0-9]{1,3}[a-z]?)\b", re.IGNORECASE)
 FOOTER_RULE_RE = re.compile(r"^\s?─{20,}\s*$")
-# Pi's footer: "anthropic claude-opus-5-5 · high │ ━━━━ 404k ● 40.4%/1.0M"
 PI_FOOTER_RE = re.compile(
     r"^\s*(?P<provider>[\w.-]+)\s+(?P<model>[\w.:/@-]+)(?:\s+·\s+(?P<effort>[\w-]+))?\s+│"
     r"(?:.*?(?P<pct>\d+(?:\.\d+)?)%/)?"
 )
 EDITOR_TOP_RE = re.compile(r"^\s?▄{20,}\s*$")
 AGENT_PROGRAMS = ("pi", "claude", "codex", "opencode", "gemini", "amp", "aider")
-# Paragraphs Pi prints at startup, after the transcript it resumed.
 STARTUP_NOISE = ("Warning:", "Run /mcp to fix")
 BOX_CHARS = "│┌└┐┘├┤─━▄▀•●○◌◷✎➔"
 SPINNER_START = ("○", "◌", "◷", "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
@@ -105,19 +103,14 @@ class BoardError(Exception):
     """A problem that stops one host, one board or the whole run."""
 
 
-# ---------------------------------------------------------------------------
-# Config
-
-
 @dataclasses.dataclass(frozen=True)
 class HostConfig:
-    name: str            # label shown in the Machine column; unique
-    board: str           # which board the host's rows go to
-    capture: bool        # may we read the tab's screen? Never on a status-only board.
-    server: str | None   # a `rex hosts` label or server address; None = this machine
-    restricted: bool = False   # on a status-only board: labels and status only
-    host_id: str | None = None # capture hosts: the Rex host id whose blocks' screens may be read;
-                               # status-only hosts: the Rex host id that must never be read
+    name: str
+    board: str
+    capture: bool
+    server: str | None
+    restricted: bool = False
+    host_id: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -128,7 +121,7 @@ class BoardConfig:
     status_only: bool
     asks: tuple[Path, ...]
     marker_dirs: tuple[Path, ...]
-    todoist: dict[str, Any] | None   # {"projects": [...]} or {"exclude_projects": [...]}
+    todoist: dict[str, Any] | None
     see_also: tuple[str, ...]
 
 
@@ -153,7 +146,6 @@ def _expand(p: str) -> Path:
 
 
 def _bool(obj: dict[str, Any], key: str, what: str, default: bool) -> bool:
-    """A privacy flag: absent means the default; anything but true/false (null included) is an error."""
     if key not in obj:
         return default
     value = obj[key]
@@ -189,8 +181,6 @@ def check_todoist_spec(spec: Any, board: str) -> dict[str, Any] | None:
                              "(all matching labeled tasks are already listed)")
         return spec
     selectors = [k for k in ("projects", "exclude_projects", "project") if k in spec]
-    # Without the due list, exactly one selector. With it, "projects" are listed
-    # in full and "exclude_projects" are left out of the due list.
     if not due and len(selectors) > 1:
         raise BoardError(f"rex-status-board: board {board!r}: todoist takes one of projects, exclude_projects or project")
     if due and "project" in spec:
@@ -199,7 +189,6 @@ def check_todoist_spec(spec: Any, board: str) -> dict[str, Any] | None:
 
 
 def board_path(p: str) -> Path:
-    """The board file's absolute path. No part of its directory may be a symlink."""
     raw = Path(os.path.abspath(_expand(p)))
     if raw.parent.resolve() != raw.parent:
         raise BoardError(f"rex-status-board: board directory {raw.parent} goes through a symlink; use its real path")
@@ -249,8 +238,6 @@ def load_config(path: Path) -> Config:
         names.add(name)
         if h.get("board") not in boards:
             raise BoardError(f"rex-status-board: host {name!r} names unknown board {h.get('board')!r}")
-        # "server": a rex hosts label or address. "rexboard_host" is the older key:
-        # "local" means this machine.
         server = h.get("server", h.get("rexboard_host"))
         if server in (None, "", "local"):
             server = None
@@ -295,10 +282,6 @@ def load_config(path: Path) -> Config:
     )
 
 
-# ---------------------------------------------------------------------------
-# Running commands
-
-
 @dataclasses.dataclass
 class CmdResult:
     ok: bool
@@ -322,15 +305,10 @@ def short_error(err: str) -> str:
 
 
 class Rex:
-    """Read-only Rex API calls for one server. Never starts a server.
-
-    Errors say which call failed or timed out, never Rex's stderr, so nothing
-    a remote machine prints reaches a board or the log."""
-
     def __init__(self, cfg: Config, server: str | None, deadline: float):
         self.cfg = cfg
         self.server = server
-        self.deadline = deadline   # time.monotonic() after which calls stop
+        self.deadline = deadline
 
     def call(self, method: str, params: dict[str, Any] | None = None) -> Any:
         left = self.deadline - time.monotonic()
@@ -360,10 +338,6 @@ class Rex:
         return self.call("block.method", params)
 
 
-# ---------------------------------------------------------------------------
-# Tab rows
-
-
 @dataclasses.dataclass
 class Tab:
     machine: str
@@ -372,30 +346,28 @@ class Tab:
     tab: str
     window_id: str
     block_id: str
-    host_id: str = ""              # Rex's id for the machine the block runs on
-    read_error: str | None = None  # its status couldn't be read
+    host_id: str = ""
+    read_error: str | None = None
     pane_index: int = 1
     panes_in_tab: int = 1
     program: str = ""
-    rex_state: str = "unknown"     # idle/working/done/blocked/error/unknown
+    rex_state: str = "unknown"
     rex_kind: str | None = None
     children_working: int = 0
     status_at: dt.datetime | None = None
-    # Screen-derived (capture hosts only)
     model: str | None = None
     effort: str | None = None
     context_pct: float | None = None
-    last_line: str | None = None   # the message's last paragraph
-    message: str | None = None     # the whole last message, as far as it is on screen
+    last_line: str | None = None
+    message: str | None = None
     says_blocked: bool = False
     screen_hash: str | None = None
     screen_error: str | None = None
-    # Derived
     state: str = STATE_IDLE
     handoff_due: bool = False
     note: str = ""
     last_activity: dt.datetime | None = None
-    first_seen: dt.datetime | None = None   # when this board first saw the tab
+    first_seen: dt.datetime | None = None
 
     @property
     def key(self) -> str:
@@ -413,8 +385,8 @@ class Tab:
 class HostResult:
     host: HostConfig
     tabs: list[Tab]
-    offline: str | None = None          # unreachable: the reason
-    gaps: list[str] = dataclasses.field(default_factory=list)   # parts that couldn't be read
+    offline: str | None = None
+    gaps: list[str] = dataclasses.field(default_factory=list)
 
 
 def parse_time(s: Any) -> dt.datetime | None:
@@ -433,11 +405,6 @@ def parse_time(s: Any) -> dt.datetime | None:
 
 
 def apply_status_records(t: Tab, records: list[dict[str, Any]]) -> None:
-    """Rex program_status records -> state, kind, program, time.
-
-    The root record (no id) is the program's own state. A child record counts
-    as blocked or working only if it is at least as new as the root, so a
-    leftover child can't override what the program reports now."""
     if not records:
         return
     root = next((r for r in records if not r.get("id")), None) or records[0]
@@ -469,18 +436,13 @@ def number_panes(tabs: list[Tab]) -> None:
 
 
 def collect_host(cfg: Config, h: HostConfig) -> HostResult:
-    """Every tab on one Rex server, through read-only API calls. No screens yet.
-
-    Calls made: server.version, session.list, session.view, and per block
-    program_status. A block with no status gets `process` (only its foreground
-    program's name is kept). Nothing else."""
     rex = Rex(cfg, h.server, time.monotonic() + cfg.host_budget_s)
     res = HostResult(h, [])
     try:
         try:
             rex.call("server.version")
         except BoardError:
-            time.sleep(cfg.retry_sleep_s)   # one retry: a dropped connection or a busy machine
+            time.sleep(cfg.retry_sleep_s)
             rex.call("server.version")
         sessions = rex.call("session.list").get("sessions", [])
     except BoardError as e:
@@ -519,11 +481,6 @@ def read_status(rex: Rex, t: Tab) -> None:
 
 
 def capture_screens(cfg: Config, results: list[HostResult]) -> None:
-    """Read the live screen of each block on a capture host whose Rex host id is that host's pinned host_id.
-
-    Any other block (one running on another machine, or every block of a
-    server that isn't the machine the config says) is left unread. A pin that
-    shows up on a status-only host this run is not captured at all."""
     protected = {h.host_id for h in cfg.hosts if h.restricted}
     for r in results:
         if r.host.restricted:
@@ -546,9 +503,6 @@ def capture_screens(cfg: Config, results: list[HostResult]) -> None:
                 t.screen_error = "skipped: not the pinned host"
                 continue
             try:
-                # The live screen only: bounded by the terminal's size. Pi draws on
-                # the alternate screen, so it has no scrollback; what's on the
-                # live screen is all Rex holds of its last message anyway.
                 screen = rex.block(t.session_id, t.block_id, "format", {
                     "format": "text", "trim": True, "area": {"from": {"tag": "active", "x": 0, "y": 0}},
                 }).get("content") or ""
@@ -567,20 +521,11 @@ def collect_all(cfg: Config) -> list[HostResult]:
         return list(pool.map(lambda h: collect_host(cfg, h), cfg.hosts))
 
 
-# ---------------------------------------------------------------------------
-# Reading a tab's screen (capture hosts only)
-
-
 def clean_line(line: str) -> str:
     return line.strip().strip(BOX_CHARS).strip()
 
 
 def read_screen(t: Tab, screen: str) -> None:
-    """Model, context % and the last message from the live screen of an agent tab.
-
-    Pi's bottom area is: a rule, the model/context footer, the editor box (▄ … ▀)
-    and the cwd/status lines. Everything from the rule down is cut off before
-    the message and the change hash are read."""
     lines = screen.splitlines()
     end = len(lines)
     for i in range(len(lines) - 1, -1, -1):
@@ -600,12 +545,10 @@ def read_screen(t: Tab, screen: str) -> None:
     while end > 0 and (FOOTER_RULE_RE.match(lines[end - 1]) or PI_FOOTER_RE.match(lines[end - 1])):
         end -= 1
     body = lines[:end]
-    # The change hash skips spinner and timer lines and ignores digits, so a
-    # ticking clock or token count isn't activity.
     stable = [re.sub(r"\d+", "0", l.rstrip()) for l in body if not l.strip().lstrip("│ ").startswith(SPINNER_START)]
     t.screen_hash = hashlib.sha256("\n".join(stable).encode()).hexdigest()[:16]
     if not (t.model is not None or t.program.lower() in AGENT_PROGRAMS):
-        return  # a shell or another program: its screen is not a message
+        return
     message = "\n\n".join(p for p in last_message(body).split("\n\n") if not p.startswith(STARTUP_NOISE))
     if not message:
         return
@@ -616,13 +559,6 @@ def read_screen(t: Tab, screen: str) -> None:
 
 
 def last_message(body: list[str]) -> str:
-    """The agent's last message as far as it is on screen, paragraphs separated by blank lines.
-
-    Pi starts an assistant message with a "•" line in column 1 and indents its
-    text (tables included) by four; tool boxes and turn rules sit in column 1.
-    Read upwards from the footer to the message's "•" line (a "• Thinking"
-    line is not part of the message) or to a column-1 box. A tool box or
-    spinner below any text means the agent is mid-turn: no message."""
     out: list[str] = []
     for raw in reversed(body):
         s = raw.rstrip()
@@ -646,20 +582,15 @@ def last_message(body: list[str]) -> str:
     out.reverse()
     text = "\n".join(out).strip()
     text = re.sub(r"\n{3,}", "\n\n", text)
-    # Pi wraps long lines; join wrapped lines within a paragraph.
     return "\n\n".join(" ".join(p.split()) for p in text.split("\n\n") if p.strip())
-
-
-# ---------------------------------------------------------------------------
-# Asks files
 
 
 @dataclasses.dataclass
 class Ask:
     lane: str
     id: str
-    status: str          # open / answered / defaulted / dropped
-    status_text: str     # the whole Status cell, e.g. "open (waiting on a vendor)"
+    status: str
+    status_text: str
     ask: str
     from_: str
     default: str
@@ -685,10 +616,6 @@ NO_DEADLINE = ("none", "-", "—", "")
 
 
 def parse_deadline(s: str, tz: ZoneInfo, today: dt.date | None = None) -> dt.datetime | None:
-    """"Tue Dec 8", "Dec 8 5 PM", "Tue Dec 8 17:00", "2026-12-08 17:00" (ET) -> UTC.
-
-    A date with no time means the end of that day. A date with no year is the
-    next such date that isn't more than 60 days ago."""
     s = re.sub(r"\s*(ET|EST|EDT)$", "", s.strip(), flags=re.IGNORECASE)
     s = re.sub(r"^(mon|tue|wed|thu|fri|sat|sun)[a-z]*,?\s+", "", s, flags=re.IGNORECASE)
     s = re.sub(r"\s+", " ", s).strip().rstrip(",")
@@ -727,12 +654,6 @@ def is_separator(cells: list[str]) -> bool:
 
 
 def read_asks(path: Path, tz: ZoneInfo, log: list[str]) -> list[Ask]:
-    """Rows of every asks table: | id | ask | from | default if no answer | deadline | status |
-
-    A table starts at a header row with id, ask and status followed by a
-    separator row, and ends at the first line that isn't a table row. A row
-    whose status doesn't start with open/answered/defaulted/dropped is kept as
-    open and flagged, so a file that is half converted still shows."""
     lane = path.parent.name
     try:
         lines = path.read_text(errors="replace").splitlines()
@@ -743,7 +664,7 @@ def read_asks(path: Path, tz: ZoneInfo, log: list[str]) -> list[Ask]:
         return []
     asks: list[Ask] = []
     header: list[str] | None = None
-    pending: list[str] | None = None   # a header row waiting for its separator
+    pending: list[str] | None = None
     for n, line in enumerate(lines, 1):
         if not line.lstrip().startswith("|"):
             header = pending = None
@@ -751,7 +672,7 @@ def read_asks(path: Path, tz: ZoneInfo, log: list[str]) -> list[Ask]:
         cells = split_row(line)
         nxt = lines[n] if n < len(lines) else ""
         if header is not None and nxt.lstrip().startswith("|") and is_separator(split_row(nxt)):
-            header = None   # this row heads another table glued on: the asks table ends here
+            header = None
         if pending is not None:
             header, pending = (pending, None) if is_separator(cells) else (None, None)
             continue
@@ -761,7 +682,7 @@ def read_asks(path: Path, tz: ZoneInfo, log: list[str]) -> list[Ask]:
                 pending = names
             continue
         if is_separator(cells):
-            header = None   # a second separator means a new table glued on; stop
+            header = None
             continue
         row = dict(zip(header, cells + [""] * (len(header) - len(cells))))
         if not row.get("id"):
@@ -783,9 +704,8 @@ def read_asks(path: Path, tz: ZoneInfo, log: list[str]) -> list[Ask]:
 
 
 def parse_from(s: str) -> tuple[str | None, str]:
-    """"mac:lane-b › Build PM (P-3)" -> ("mac", "lane-b › build pm")."""
     s = s.strip().replace("`", "")
-    s = re.sub(r"\s*\([^)]*\)\s*$", "", s)            # trailing "(note)"
+    s = re.sub(r"\s*\([^)]*\)\s*$", "", s)
     machine = None
     m = re.match(r"^([A-Za-z0-9._-]+):\s*(.*)$", s)
     if m:
@@ -798,21 +718,16 @@ def norm_where(s: str) -> str:
     return parse_from(s)[1]
 
 
-# ---------------------------------------------------------------------------
-# Markers: <id>.WAITING / <id>.BLOCKED / <id>.DONE and <id>-*-TASK.md
-
-
 @dataclasses.dataclass
 class Marker:
     id: str
-    kind: str          # WAITING, BLOCKED or SCHEDULED
+    kind: str
     path: Path
     first_line: str
     at: dt.datetime
 
 
 def walk_dirs(root: Path, depth: int) -> list[Path]:
-    """root and its subdirectories down to `depth` levels, without descending further."""
     found = [root]
     level = [root]
     for _ in range(depth):
@@ -835,9 +750,6 @@ def first_line_of(p: Path) -> str:
 
 
 def scan_markers(dirs: Iterable[Path]) -> tuple[list[Marker], set[str], dict[str, float]]:
-    """Open markers, ids with an open task, and the newest change time per task id.
-
-    Only regular files count; a file that vanishes mid-scan is skipped."""
     markers: list[Marker] = []
     open_tasks: set[str] = set()
     task_mtime: dict[str, float] = {}
@@ -877,10 +789,6 @@ class Timer:
 
 
 def armed_timers(cfg: Config, now: dt.datetime, log: list[str]) -> dict[str, list[Timer]]:
-    """Armed systemd timers on this machine (system and user), by the task id in their unit name.
-
-    A unit name counts for task 62h when "62h" is one of its dash-separated
-    words (lane-12h-nightly-check.timer). Read-only."""
     by_task: dict[str, list[Timer]] = {}
     for scope in ([], ["--user"]):
         r = run_cmd([cfg.systemctl_bin, *scope, "list-timers", "--all", "--output=json", "--no-pager"], cfg.timeout_s)
@@ -912,10 +820,6 @@ def tab_task_id(t: Tab) -> str | None:
     return m.group(1).lower() if m else None
 
 
-# ---------------------------------------------------------------------------
-# State
-
-
 def ask_matches(a: Ask, t: Tab, default_machine: str) -> bool:
     machine, where = parse_from(a.from_)
     return (machine or default_machine) == t.machine.lower() and where == norm_where(f"{t.session} › {t.tab}")
@@ -941,7 +845,7 @@ def classify(t: Tab, cfg: Config, now: dt.datetime, asks: list[Ask], markers: li
     working = t.rex_state == "working" or t.children_working > 0
 
     blocked_marker = next((m for m in my_markers if m.kind == "BLOCKED"), None)
-    waiting_marker = next((m for m in my_markers if m.kind == "WAITING"), None)   # a note only, not Waiting
+    waiting_marker = next((m for m in my_markers if m.kind == "WAITING"), None)
     scheduled_marker = next((m for m in my_markers if m.kind == "SCHEDULED"), None)
     my_timers = (timers or {}).get(tid or "", [])
     if t.rex_state == "error":
@@ -951,7 +855,6 @@ def classify(t: Tab, cfg: Config, now: dt.datetime, asks: list[Ask], markers: li
     elif t.says_blocked and not working:
         t.state, t.note = STATE_BLOCKED, t.last_line or "BLOCKED"
     elif t.rex_state == "blocked" and t.rex_kind in PROMPT_KINDS:
-        # A real prompt: Rex says what kind. A bare "blocked" with no kind isn't proof of one.
         t.state, t.note = STATE_WAITING, f"Rex: waiting on {PROMPT_KINDS[t.rex_kind]}"
     elif my_asks:
         a = my_asks[0]
@@ -975,7 +878,7 @@ def classify(t: Tab, cfg: Config, now: dt.datetime, asks: list[Ask], markers: li
                   else "Rex: blocked, no prompt kind given" if t.rex_state == "blocked" else (t.last_line or ""))
         quiet_since = t.last_activity or t.first_seen
         if (quiet_since is not None and now - quiet_since >= dt.timedelta(hours=cfg.stale_hours)
-                and t.rex_state != "blocked"):   # a bare "blocked" may still be a prompt: keep it in view
+                and t.rex_state != "blocked"):
             t.state = STATE_STALE
 
 
@@ -991,10 +894,6 @@ def fmt_duration(d: dt.timedelta | None) -> str:
 
 
 def update_activity(tabs: list[Tab], prev: dict[str, Any], now: dt.datetime) -> dict[str, Any]:
-    """Last activity = the later of Rex's last status change and the last time the screen changed.
-
-    Remembers each tab's screen hash between runs. Entries for tabs not seen
-    this run (a host offline, a tab closed) are kept for STATE_KEEP_DAYS."""
     keep_after = now - dt.timedelta(days=STATE_KEEP_DAYS)
     seen: dict[str, Any] = {k: v for k, v in prev.items()
                             if isinstance(v, dict) and (parse_time(v.get("last_seen")) or now) >= keep_after}
@@ -1002,7 +901,6 @@ def update_activity(tabs: list[Tab], prev: dict[str, Any], now: dt.datetime) -> 
         p = prev.get(t.key) or {}
         changed_at = parse_time(p.get("screen_changed_at"))
         if t.screen_hash and p.get("screen_hash") != t.screen_hash:
-            # First sight: don't claim a change we didn't see; Rex's time stands in.
             changed_at = now if p.get("screen_hash") else t.status_at
         candidates = [x for x in (t.status_at, changed_at) if x]
         t.last_activity = max(candidates) if candidates else None
@@ -1015,9 +913,6 @@ def update_activity(tabs: list[Tab], prev: dict[str, Any], now: dt.datetime) -> 
         }
     return seen
 
-
-# ---------------------------------------------------------------------------
-# Todoist (read-only)
 
 TodoistGroups = list[tuple[str, list[dict[str, Any]]]]
 
@@ -1034,7 +929,6 @@ TodoistResult = TodoistGroups | TodoistLabelList | str
 
 
 def excluded_project_ids(projects: list[dict[str, Any]], exclude_names: set[str]) -> set[str]:
-    """IDs of projects whose name is in exclude_names, plus any nested sub-projects."""
     if not exclude_names:
         return set()
     by_id = {p["id"]: p for p in projects if isinstance(p, dict) and "id" in p}
@@ -1054,17 +948,6 @@ def excluded_project_ids(projects: list[dict[str, Any]], exclude_names: set[str]
 
 
 def todoist_open_tasks(cfg: Config, spec: dict[str, Any], today: dt.date | None = None) -> TodoistResult:
-    """Open tasks, read-only (`todoist projects` and `todoist list` only).
-
-    spec:
-      {"label": name, "exclude_projects": [names]}   all open tasks with label,
-                                                     excluding listed projects (& sub-projects)
-      {"projects": [names]}                          those projects, in full ([] lists nothing)
-      {"exclude_projects": [names]}                  every other project, in full
-      {"project": name}                              one project
-      add "due_today_or_overdue": true to also list, as one group, every task
-      due today or earlier (ET) from the other projects, except exclude_projects.
-    """
     projects: list[dict[str, Any]] = []
     cursor = None
     for _ in range(20):
@@ -1129,7 +1012,6 @@ def todoist_open_tasks(cfg: Config, spec: dict[str, Any], today: dt.date | None 
             if label not in labels:
                 continue
             pid = x.get("project_id")
-            # Fail closed on excluded projects (incl. sub-projects) and unknown project_ids when excluding.
             if pid in excluded_ids or (exclude and pid not in names):
                 continue
             due = task_due_date(x, cfg.timezone)
@@ -1191,7 +1073,6 @@ def todoist_open_tasks(cfg: Config, spec: dict[str, Any], today: dt.date | None 
 
 
 def task_due_date(task: dict[str, Any], tz: ZoneInfo) -> dt.date | None:
-    """A Todoist task's due date in ET: "2026-12-08", or a date-time (UTC "…Z" is converted)."""
     s = (task.get("due") or {}).get("date") if isinstance(task.get("due"), dict) else None
     if not isinstance(s, str) or len(s) < 10:
         return None
@@ -1204,7 +1085,6 @@ def task_due_date(task: dict[str, Any], tz: ZoneInfo) -> dt.date | None:
 
 
 def task_age_days(task: dict[str, Any], today: dt.date, tz: ZoneInfo) -> int | None:
-    """Age in calendar days (ET) from added_at/created_at to today, clamped >= 0."""
     raw = task.get("added_at") or task.get("created_at")
     if not isinstance(raw, str) or len(raw) < 10:
         return None
@@ -1214,10 +1094,6 @@ def task_age_days(task: dict[str, Any], today: dt.date, tz: ZoneInfo) -> int | N
     with contextlib.suppress(ValueError):
         return max(0, (today - dt.date.fromisoformat(raw[:10])).days)
     return None
-
-
-# ---------------------------------------------------------------------------
-# Rendering
 
 
 def cell(s: Any, limit: int = 140) -> str:
@@ -1428,7 +1304,6 @@ def status_signal(t: Tab) -> str:
 
 
 def render_status_only(cfg: Config, board: BoardConfig, results: list[HostResult], now: dt.datetime) -> str:
-    """Labels, program and Rex status only: no screen content, titles, messages, model or context."""
     tz = cfg.timezone
     tabs = [t for r in results for t in r.tabs]
     out = [f"# {board.title}", ""]
@@ -1450,29 +1325,19 @@ def render_status_only(cfg: Config, board: BoardConfig, results: list[HostResult
     return "\n".join(out) + "\n"
 
 
-# ---------------------------------------------------------------------------
-# Writing
-
-
 CHANGED_PLACEHOLDER = "@@CHANGED@@"
 
 
 def checked_line(now: dt.datetime, tz: ZoneInfo, machines: str) -> str:
-    """The board's time line. Rewritten every run, so a stopped timer shows as an old "Checked" time."""
     return f"Checked {fmt_et(now, tz)} ET (every 15 min) · content last changed {CHANGED_PLACEHOLDER} ET · {machines}"
 
 
 def content_key(text: str) -> str:
-    """Hash of a board without its time line: tells a content change from a routine check."""
     body = "\n".join(l for l in text.splitlines() if not l.startswith(("Checked ", "Updated ")))
     return hashlib.sha256(body.encode()).hexdigest()
 
 
 def open_dir_nofollow(directory: Path) -> int:
-    """Open an absolute directory path one component at a time, never following a symlink.
-
-    Missing directories are created on the way. Raises OSError (ELOOP or
-    ENOTDIR) if any component is a symlink or not a directory."""
     if not directory.is_absolute():
         raise OSError(f"{directory} is not an absolute path")
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -1494,13 +1359,6 @@ def open_dir_nofollow(directory: Path) -> int:
 
 
 def write_board(path: Path, text: str) -> None:
-    """Atomic write (temp file + rename), every run: the "Checked" time always moves.
-
-    The directory is opened component by component without following any
-    symlink, and the read, the temp file and the rename all go through that
-    descriptor, so no directory swapped for a symlink can redirect it. A board that is a symlink
-    or not a regular file is refused. Keeps an existing file's permissions;
-    a new board is 0600."""
     dfd = open_dir_nofollow(path.parent)
     try:
         name, mode = path.name, 0o600
@@ -1540,10 +1398,6 @@ def append_log(state_dir: Path, lines: list[str]) -> None:
             f.write(line.rstrip() + "\n")
 
 
-# ---------------------------------------------------------------------------
-# Main
-
-
 def build_boards(cfg: Config, results: list[HostResult], now: dt.datetime, log: list[str]) -> dict[str, str]:
     texts: dict[str, str] = {}
     for board in cfg.boards.values():
@@ -1554,7 +1408,6 @@ def build_boards(cfg: Config, results: list[HostResult], now: dt.datetime, log: 
         asks = [a for p in board.asks for a in read_asks(p, cfg.timezone, log)]
         markers, open_tasks, task_mtime = scan_markers(board.marker_dirs)
         default_machine = mine[0].host.name.lower() if mine else ""
-        # Timers are this machine's: they apply to the board's local host only.
         local = next((r.host.name.lower() for r in mine if r.host.server is None), "")
         timers = armed_timers(cfg, now, log) if local else {}
         tabs = [t for r in mine for t in r.tabs]
@@ -1632,7 +1485,6 @@ def run(cfg: Config, state_dir: Path, dry_run: bool) -> int:
 
 
 def print_host_ids(config_path: Path) -> int:
-    """Read-only: which Rex host ids each configured server's blocks run on. Never reads screens."""
     try:
         raw = json.loads(config_path.read_text())
     except (OSError, json.JSONDecodeError) as e:

@@ -46,16 +46,13 @@ import { defineTool, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 export const TOOL_NAMES = ["leaf_review_plan", "leaf_review_changes"] as const;
 
-/** Whether this session should get the review tools. */
 export function reviewToolsWanted(mode: string | undefined, env: Record<string, string | undefined>): boolean {
 	if (mode !== "tui") return false;
 	return Boolean(env.REX_BLOCK) || Boolean(env.TMUX) || env.HERDR_ENV === "1";
 }
 
-/** The pinned install from `./dot leaf --apply`, resolved when a tool runs. */
 export const leafPath = () => join(homedir(), ".local", "bin", "leaf");
 
-/** Runs leaf until the person sends the review, and hands it to the model. */
 async function review(pi: ExtensionAPI, args: string[], signal?: AbortSignal) {
 	const result = await pi.exec(leafPath(), [...args, "--wait"], { signal });
 	const text = (result.stdout || result.stderr || "").trim();
@@ -92,8 +89,6 @@ export const splitArgs = (text: string): string[] => {
 			if (ch === quote) quote = null;
 			else current += ch;
 		} else if ((ch === '"' || ch === "'") && current === "") {
-			// Quotes open only at a token's start, so an apostrophe inside a
-			// word (it's-a.patch, /Users/o'neil) stays literal.
 			quote = ch;
 		} else if (/\s/.test(ch)) {
 			if (current) {
@@ -131,9 +126,6 @@ const requestReview = (pi: ExtensionAPI) =>
 	});
 
 export default function (pi: ExtensionAPI) {
-	// Pi builds a new extension instance for /new, /resume, /fork and /reload,
-	// so this flag is per instance; the tool check below covers tools that
-	// outlive one (or another copy of them, such as Leaf's own leaf-margin.ts).
 	let registered = false;
 	pi.on("session_start", (_event, ctx) => {
 		if (registered || !reviewToolsWanted(ctx.mode, process.env)) return;

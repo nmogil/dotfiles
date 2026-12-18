@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Verify scaffold application excludes dependency/runtime trees.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -29,12 +28,6 @@ test ! -e "$DEST/agent/sessions"
 
 printf '%s\n' 'ok   Pi scaffold excludes dependencies and runtime state'
 
-# --- ./dot pi install: installs @latest via npm, then requires >= the minimum ----
-# Stub node+npm (PI_NPM_NODE/PI_NPM_CLI) install a fake npm-layout Pi whose
-# package.json says $STUB_NEW_VERSION into a temp prefix. Its CLI logs every
-# launch; `--version` prints $STUB_CLI_VERSION (default: the package version)
-# and exits $STUB_CLI_EXIT (default 0). A stub `vp` removes the fake Vite+ Pi.
-# Nothing touches the real npm or HOME.
 . "$ROOT/scripts/lib/pi-cli.sh"
 INSTALL_HOME="$TMP/install-home"
 PREFIX="$TMP/npm-prefix"
@@ -90,8 +83,6 @@ pi_install 99.0.0 n
 [ "$INSTALL_RC" = 0 ] && [ ! -e "$TMP/npm.log" ] && [ ! -e "$TMP/npm.log.launches" ] \
   && printf '%s\n' "$INSTALL_OUT" | grep -Fq 'npm install -g @earendil-works/pi-coding-agent@latest' \
   || { printf '%s\n' "$INSTALL_OUT"; echo 'FAIL pi install: declining installs nothing'; exit 1; }
-# An active npm-layout Pi at or above the minimum is kept (./dot update keeps it
-# current); one below the minimum is replaced with the latest.
 pi_install 99.0.0
 active() {  # active <current-version>: rerun --install with that Pi on PATH
   printf '{"name": "@earendil-works/pi-coding-agent", "version": "%s"}\n' "$1" \
@@ -115,8 +106,6 @@ active 0.0.1
 
 printf '%s\n' 'ok   pi install: npm @latest, newer/equal accepted, older refused/replaced, declining installs nothing'
 
-# Migrating from Vite+: the new executable must START (--version exits 0 and
-# prints the installed version) before the working Vite+ Pi is removed.
 vite_pi() {
   mkdir -p "$INSTALL_HOME/.vite-plus/bin"
   printf '#!/bin/sh\necho 1.5.0\n' > "$INSTALL_HOME/.vite-plus/bin/pi"

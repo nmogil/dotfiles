@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""CLI behavior tests using isolated homes and a version-only Pi executable."""
 import hashlib
 import json
 import os
@@ -22,8 +21,6 @@ class PiConfigTest(unittest.TestCase):
         self.bundle = self.root / "private" / "pi-config"
         binary = self.root / "bin"
         binary.mkdir()
-        # Pi as a global npm install: <prefix>/bin/pi -> ../lib/node_modules/<pkg>/dist/cli.js.
-        # Its version lives in the package's package.json; every launch is logged.
         self.prefix = self.root / "npm"
         self.package = self.prefix / "lib/node_modules/@earendil-works/pi-coding-agent"
         self.launches = self.root / "pi-launches"
@@ -187,11 +184,9 @@ class PiConfigTest(unittest.TestCase):
         self.assertIn(f"extension dependency drift: {extension} missing chart-lib", result.stdout)
         result = self.run_cli("packages", self.vps)
         self.assertIn("would npm install in " + extension, result.stdout)
-        # A fake npm records where it ran; packages --apply must use the extension dir.
         npm = self.root / "bin/npm"
         npm.write_text("#!/bin/sh\npwd > \"$(dirname \"$0\")/npm-cwd\"\n")
         npm.chmod(0o755)
-        # Never run npm against a local manifest that differs from the baseline.
         baseline = (self.vps / extension / "package.json").read_bytes()
         self.put(self.vps, extension + "/package.json", '{"dependencies":{"chart-lib":"1"}}')
         result = self.run_cli("packages", self.vps, apply=True, expected=2)
@@ -199,17 +194,13 @@ class PiConfigTest(unittest.TestCase):
         self.assertFalse((npm.parent / "npm-cwd").exists())
         (self.vps / extension / "package.json").write_bytes(baseline)
         self.run_cli("packages", self.vps, apply=True)
-        # Compare resolved paths: macOS temp dirs live behind the /var -> /private/var symlink.
         self.assertEqual(Path((npm.parent / "npm-cwd").read_text().strip()).resolve(),
                          (self.vps / extension).resolve())
-        # Dev-only dependencies are not required; a hoisted, symlinked workspace
-        # install resolves, and apply never probes dependencies.
         self.put(self.vps, ".pi/workspace/chart-lib/package.json", "{}")
         (self.vps / ".pi/node_modules").mkdir(parents=True)
         (self.vps / ".pi/node_modules/chart-lib").symlink_to(self.vps / ".pi/workspace/chart-lib")
         self.run_cli("check", self.vps)
         self.run_cli("apply", self.vps, apply=True)
-        # Ancestor manifests must not satisfy traversal-shaped dependency names.
         self.put(self.vps, ".pi/node_modules/package.json", "{}")
         for invalid in ('{"dependencies":{"..":"1"}}', '{"dependencies":{"@scope/..":"1"}}',
                         '{"dependencies":{"../escape":"1"}}', '{"dependencies":["x"]}', '[1]', 'not json'):
@@ -223,15 +214,14 @@ class PiConfigTest(unittest.TestCase):
         self.put(self.mac, ".pi/agent/settings.json", json.dumps({"packages": [source]}))
         self.run_cli("capture", apply=True)
         self.run_cli("apply", self.vps, apply=True)
-        self.run_cli("check", self.vps, expected=1)  # Still requires installation.
+        self.run_cli("check", self.vps, expected=1)
         package = ".pi/agent/npm/node_modules/@ogulcancelik/pi-codex-compaction/package.json"
         for version in ("0.1.7", "0.1.8"):
             self.put(self.vps, package, json.dumps({"version": version}))
             self.run_cli("check", self.vps)
         result = self.run_cli("packages", self.vps)
         self.assertIn("would install " + source, result.stdout)
-        # An explicit package refresh must run even when a floating package exists.
-        binary = self.prefix / "bin/pi"  # writes through the symlink to dist/cli.js
+        binary = self.prefix / "bin/pi"
         binary.write_text("#!/usr/bin/env python3\nimport json, pathlib, sys\n"
                           "if sys.argv[1:] == ['--version']: print('1.4.0')\n"
                           "else: pathlib.Path(__file__).with_name('calls.json').write_text(json.dumps(sys.argv[1:]))\n")
@@ -258,8 +248,6 @@ class PiConfigTest(unittest.TestCase):
             {"name": "@earendil-works/pi-coding-agent", "version": version}, indent="\t"))
 
     def test_read_only_commands_never_launch_pi(self):
-        # Pi's entry point can write (compile cache, settings lock) even for --version,
-        # so read-only paths read the installed package.json instead.
         self.run_cli("capture")
         self.run_cli("capture", apply=True)
         self.launches.unlink(missing_ok=True)
@@ -313,7 +301,7 @@ class PiConfigTest(unittest.TestCase):
             self.assertIn("invalid Pi baseline manifest", result.stderr)
 
     def test_older_pi_than_the_minimum_refuses_apply(self):
-        self.run_cli("capture", apply=True)  # manifest piVersion (the minimum) = 1.4.0
+        self.run_cli("capture", apply=True)
         self.set_pi_version("1.3.9")
         result = self.run_cli("apply", self.vps, apply=True, expected=2)
         self.assertFalse(self.vps.exists())
@@ -337,7 +325,7 @@ class PiConfigTest(unittest.TestCase):
 
     def test_minimum_compares_numerically_not_lexically(self):
         self.set_pi_version("1.9.0")
-        self.run_cli("capture", apply=True)  # minimum 1.9.0
+        self.run_cli("capture", apply=True)
         self.set_pi_version("1.10.0")
         self.run_cli("apply", self.vps, apply=True)
         manifest = json.loads((self.bundle / "manifest.json").read_text())
@@ -393,13 +381,11 @@ class PiConfigTest(unittest.TestCase):
     def test_package_minimums_refuse_older_pins_everywhere(self):
         name = "@juicesharp/rpiv-ask-user-question"
         package = f".pi/agent/npm/node_modules/{name}/package.json"
-        # Capture refuses a live pin below the minimum, prerelease of it included.
         for old in ("2.15.0", "2.16.0-beta.1", "1.99.99"):
             self.put(self.mac, ".pi/agent/settings.json", json.dumps({"packages": [f"npm:{name}@{old}"]}))
             result = self.run_cli("capture", apply=True, expected=2)
             self.assertIn(f"package minimum: {name}@{old} is older than 2.16.0", result.stderr)
             self.assertFalse(self.bundle.exists())
-        # Equal and newer (numerically, not lexically) are accepted.
         for ok in ("2.16.0", "2.16.1", "2.100.0", "3.0.0-rc.1"):
             self.put(self.mac, ".pi/agent/settings.json", json.dumps({"packages": [f"npm:{name}@{ok}"]}))
             self.run_cli("capture")
@@ -407,8 +393,6 @@ class PiConfigTest(unittest.TestCase):
         self.run_cli("apply", self.vps, apply=True)
         self.put(self.vps, package, '{"version":"3.0.0-rc.1"}')
         self.run_cli("check", self.vps)
-        # A baseline someone edited below the minimum is refused by apply and
-        # check, before anything is written.
         settings = self.bundle / "files/.pi/agent/settings.json"
         manifest = json.loads((self.bundle / "manifest.json").read_text())
         old = settings.read_text().replace("3.0.0-rc.1", "2.15.0")
@@ -420,7 +404,6 @@ class PiConfigTest(unittest.TestCase):
             result = self.run_cli(command, self.vps, apply=apply, expected=2)
             self.assertIn("is older than 2.16.0", result.stderr)
         self.assertEqual((self.vps / ".pi/agent/settings.json").read_text(), before)
-        # Packages without a minimum keep working at any exact version.
         self.put(self.mac, ".pi/agent/settings.json", '{"packages":["npm:@example/pi-test@0.0.1"]}')
         self.run_cli("capture")
 
@@ -439,9 +422,6 @@ class PiConfigTest(unittest.TestCase):
         self.assertFalse(self.bundle.exists())
 
 
-    # --protect-local (used by ./dot update): never overwrite or archive a live
-    # file that differs from the incoming baseline unless it matched the
-    # previous baseline (i.e. it holds no local change).
     def tree(self, home):
         return {str(p.relative_to(home)): p.read_bytes() for p in sorted(home.rglob("*")) if p.is_file()}
 
@@ -459,8 +439,6 @@ class PiConfigTest(unittest.TestCase):
         return tuple(args)
 
     def test_protect_local_upgrades_from_a_previous_baseline_below_a_minimum(self):
-        # ./dot update compares against the baseline this machine last applied,
-        # which may predate a package minimum. Only the incoming one must meet it.
         name = "@juicesharp/rpiv-ask-user-question"
         self.put(self.mac, ".pi/agent/settings.json", json.dumps({"packages": [f"npm:{name}@2.16.0"]}))
         self.run_cli("capture", apply=True)
@@ -473,7 +451,7 @@ class PiConfigTest(unittest.TestCase):
         manifest["files"][".pi/agent/settings.json"] = hashlib.sha256(old.encode()).hexdigest()
         (previous / "manifest.json").write_text(json.dumps(manifest))
         self.run_cli("apply", self.vps, apply=True)
-        self.put(self.vps, ".pi/agent/settings.json", old)  # what the old baseline left behind
+        self.put(self.vps, ".pi/agent/settings.json", old)
         self.run_cli("apply", self.vps, apply=True, extra_args=self.protect(previous))
         live = json.loads((self.vps / ".pi/agent/settings.json").read_text())
         self.assertEqual(live["packages"], [f"npm:{name}@2.16.0"])
@@ -490,7 +468,7 @@ class PiConfigTest(unittest.TestCase):
         preview = self.run_cli("apply", self.vps, expected=3, extra_args=self.protect(previous))
         self.assertIn("local change  .pi/agent/extensions/new.ts", preview.stdout)
         self.assertEqual(self.tree(self.vps), before)
-        self.run_cli("apply", self.vps, apply=True)  # without the guard: unchanged behavior
+        self.run_cli("apply", self.vps, apply=True)
         self.assertEqual((self.vps / ".pi/agent/extensions/new.ts").read_text(), "export const fromMac = 1;\n")
 
     def test_protect_local_allows_new_absent_or_identical_files_and_clean_updates(self):
@@ -564,8 +542,6 @@ class PiConfigTest(unittest.TestCase):
 
 
 class PiVersionHelperTest(unittest.TestCase):
-    """The one Python version-compare helper (scripts/lib/pi_version.py)."""
-
     @classmethod
     def setUpClass(cls):
         import importlib.util
@@ -598,7 +574,6 @@ class PiVersionHelperTest(unittest.TestCase):
                 self.module.parse(junk)
 
     def make_install(self, root, prefix_rel, bin_rel=None, package_rel=None, version="1.6.1"):
-        """Build <root>/<prefix_rel>/lib/node_modules/<pkg> (or package_rel) and a bin/pi symlink."""
         root = Path(root)
         package = root / (package_rel or f"{prefix_rel}/lib/node_modules/@earendil-works/pi-coding-agent")
         cli = package / "dist/bundle/cli.js"
@@ -615,7 +590,6 @@ class PiVersionHelperTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             pi = self.make_install(tmp, "usr")
             self.assertEqual(self.module.installed_version(str(pi)), "1.6.1")
-            # The same install reached through a symlinked PATH directory still counts.
             (Path(tmp) / "linkbin").symlink_to(Path(tmp) / "usr/bin")
             self.assertEqual(self.module.installed_version(str(Path(tmp) / "linkbin/pi")), "1.6.1")
 
@@ -647,7 +621,7 @@ class PiVersionHelperTest(unittest.TestCase):
             with self.assertRaises(not_npm):
                 self.module.installed_version(str(plain))
             good = self.make_install(tmp, "good")
-            with self.assertRaises(not_npm):  # relative paths are never trusted
+            with self.assertRaises(not_npm):
                 self.module.installed_version(os.path.relpath(good))
             with self.assertRaises(not_npm):
                 self.module.installed_version(str(Path(tmp) / "missing/bin/pi"))
@@ -657,13 +631,10 @@ class PiVersionHelperTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             pi = self.make_install(tmp, "usr")
             package_json = Path(tmp) / "usr/lib/node_modules/@earendil-works/pi-coding-agent/package.json"
-            # Only a manifest verified as @earendil-works/pi-coding-agent with an
-            # unreadable version is "metadata unavailable"...
             for version in ("1.6", None, 160, "1.6.0-beta.1"):
                 package_json.write_text(json.dumps({"name": "@earendil-works/pi-coding-agent", "version": version}))
                 with self.assertRaises(unavailable, msg=version):
                     self.module.installed_version(str(pi))
-            # ...anything that does not prove it is that package is not the install.
             for content in ("{broken", "[]", json.dumps({"name": "other", "version": "1.6.1"}),
                             json.dumps({"version": "1.6.1"}), b"\xff\xfe"):
                 if isinstance(content, bytes):

@@ -1,19 +1,4 @@
 #!/usr/bin/env bash
-# setup-pi-agent.sh — opt-in installer for the Pi coding agent scaffold.
-#
-# Safe by default: with no flags it does a DRY RUN and writes nothing. It copies
-# the inert scaffold into ${PI_HOME:-$HOME/.pi} only with --apply, and never
-# overwrites an existing file unless you pass --force (which backs the file up
-# first). It can optionally install the pi CLI with --install.
-#
-# The scaffold itself is NOT tracked in this public repo (its upstream carries
-# no license grant — see docs/licensing.md). Point DOTFILES_PI_SCAFFOLD_DIR in
-# ~/.config/dotfiles/local.env at a local checkout of your scaffold (e.g. a
-# private companion repo). A templates/pi/ directory in this repo, if you add
-# one in a fork, is used as the fallback.
-#
-# It deliberately does NOT: run npm install, create your real settings.json /
-# mcp.json (copy the *.example.json yourself), or touch any auth/session state.
 set -euo pipefail
 
 script_dir() {
@@ -186,9 +171,6 @@ EOF
         echo "setup-pi-agent: $(pi_too_old_hint "$version" "$PI_MIN_VERSION")" >&2
         exit 1
       }
-      # Smoke test (an install path, so launching Pi is fine here): the new
-      # absolute executable must start and report the installed version
-      # BEFORE the working Vite+ Pi is removed. On failure the old Pi stays.
       smoke_rc=0
       smoke="$(cd "$HOME" && "$npm_pi" --version 2>/dev/null < /dev/null)" || smoke_rc=$?
       if [ "$smoke_rc" -ne 0 ] || [ "$smoke" != "$version" ]; then
@@ -244,7 +226,6 @@ echo "mode:   $mode$force_note"
 echo
 
 copied=0 skipped=0 backed=0
-# Walk every scaffold file (including dotfiles like .gitignore) relative to SRC.
 while IFS= read -r -d '' f; do
   rel="${f#"$SRC"/}"
   target="$DEST/$rel"

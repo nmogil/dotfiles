@@ -1,11 +1,4 @@
 #!/usr/bin/env bash
-# Opt-in Mac Rex config installer. Never restarts Rex or touches agent sessions.
-# The source and destination trees must be trusted and not modified while this
-# runs (see docs/rex-image-paste.md); symlinks inside them are refused.
-# Leaf's managed block at the end of the live init.lua is machine-local: it is
-# left out of the comparison and kept on apply (scripts/lib/leaf-rex-block.pl
-# decides what counts; see docs/leaf.md). Rex validation only ever sees the
-# repo-managed files: never Leaf's block, its plugin, or the leaf binary.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SOURCE="$ROOT/config/rex"
@@ -43,16 +36,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Reserved destination names: the machine-local transfer allowlist is never installed
-# or overwritten, whether it would arrive from the overlay or as the config file itself.
 case "$(lower "$CONFIG_NAME")" in
   transfer-targets.json)
     echo "REX_CONFIG must not be named transfer-targets.json (machine-local allowlist): $CONFIG" >&2
     exit 1 ;;
 esac
 
-# Destination map: rels[i] (path relative to DEST) is installed from srcs[i].
-# The public config goes to $CONFIG under its real (possibly custom) basename.
 rels=("$CONFIG_NAME")
 srcs=("$SOURCE/init.lua")
 for relative in rex-image-paste/init.lua rex-image-paste/LICENSE \
@@ -61,8 +50,6 @@ for relative in rex-image-paste/init.lua rex-image-paste/LICENSE \
   rels+=("$relative"); srcs+=("$SOURCE/$relative")
 done
 
-# Optional private overlay (e.g. the Pi session transfer, which cannot be public):
-# every regular file under it is copied to the same relative path beside init.lua.
 # shellcheck source=lib/local-env.sh
 . "$ROOT/scripts/lib/local-env.sh"
 load_local_env || true
@@ -98,9 +85,6 @@ if [ -n "$OVERLAY" ] && [ -e "$OVERLAY" ]; then
   printf 'Private overlay: %s (%s files)\n' "$OVERLAY" "$overlay_count"
 fi
 
-# The whole destination map must be collision-free under case folding (the Mac
-# filesystem is case-insensitive): no duplicate destinations and no path that
-# is a file in one entry and a directory in another.
 folded_rels=()
 for relative in "${rels[@]}"; do folded_rels+=("$(lower "$relative")"); done
 count="${#rels[@]}"
@@ -119,10 +103,7 @@ while [ "$i" -lt "$count" ]; do
   i=$((i + 1))
 done
 
-# Verify the exact reviewed dependency before copying or loading any Lua.
 (cd "$SOURCE/rex-image-paste" && shasum -a 256 --check checksums.sha256)
-# From DEST down to every installed file: no symlinked directory, and nothing
-# that exists where a directory is needed may be anything but a directory.
 for relative in "${rels[@]}"; do
   directory="$(dirname "$DEST/$relative")"
   while :; do
@@ -136,9 +117,6 @@ for relative in "${rels[@]}"; do
 done
 config_target="$DEST/$CONFIG_NAME"
 REPO_INIT="${srcs[0]}"
-# Apply decides everything about init.lua from one snapshot of it (or of its
-# absence) and refuses to replace it if it no longer matches: Leaf rewrites it
-# whenever it opens something. Dry-run writes nothing, not even temp files.
 LIVE_EXISTED=0
 leaf_source="$config_target"
 if [ "$MODE" = apply ]; then
@@ -149,7 +127,6 @@ if [ "$MODE" = apply ]; then
     LIVE_EXISTED=1
   fi
 fi
-# live_unchanged: init.lua is still exactly the snapshot (or still absent).
 live_unchanged() {
   if [ "$LIVE_EXISTED" = 1 ]; then
     [ -f "$config_target" ] && [ ! -L "$config_target" ] && cmp -s "$LIVE_SNAPSHOT" "$config_target"
@@ -158,8 +135,6 @@ live_unchanged() {
   fi
 }
 
-# Leaf's block in init.lua (rels[0]): compare and install the public config with
-# that block appended, exactly as Leaf appends it.
 LEAF_BLOCK=0
 if { [ "$MODE" = apply ] && [ "$LIVE_EXISTED" = 1 ]; } \
   || { [ "$MODE" != apply ] && [ -f "$config_target" ] && [ ! -L "$config_target" ]; }; then
@@ -179,7 +154,6 @@ if [ "$LEAF_BLOCK" = 1 ] && [ "$MODE" = apply ]; then
   perl "$LEAF_LIB" merge "$LIVE_SNAPSHOT" "$DEST" "$HOME" "$REPO_INIT" > "$LEAF_MERGED"
   srcs[0]="$LEAF_MERGED"
 fi
-# matches_source <index> <target>: true when target already holds what rels[index] installs.
 matches_source() {
   if [ "$1" = 0 ] && [ "$MODE" = apply ]; then
     [ "$LIVE_EXISTED" = 1 ] && cmp -s "${srcs[0]}" "$LIVE_SNAPSHOT"
@@ -230,10 +204,6 @@ if [ -z "$REX" ]; then
 fi
 [ -x "$REX" ] || { echo 'Cannot find Rex CLI; set REX_BIN to its absolute path.' >&2; exit 1; }
 
-# validate_stage: rex config check on a private copy of DEST holding every
-# repo-managed file (the public init.lua without Leaf's block) and none of
-# Leaf's plugin, so validation never runs Leaf's code. Machine-local files the
-# overlay may load stay in the copy.
 validate_stage() {
   local source
   STAGE="$(mktemp -d "${TMPDIR:-/tmp}/rex-config-stage.XXXXXX")" || return 1
@@ -265,7 +235,6 @@ if [ "$MODE" = apply ] && [ "${#changes[@]}" -gt 0 ]; then
   for i in "${!changes[@]}"; do
     relative="${changes[$i]}"
     target="$DEST/$relative"
-    # init.lua is always the first change, so this aborts before anything is replaced.
     if [ "$i" = 0 ] && [ "$relative" = "$CONFIG_NAME" ] && ! live_unchanged; then
       echo "$config_target changed while applying (Leaf rewrites it when it opens something); nothing installed. Rerun." >&2
       exit 1
@@ -278,8 +247,6 @@ if [ "$MODE" = apply ] && [ "${#changes[@]}" -gt 0 ]; then
       mkdir -p "$backup/$(dirname "$relative")"
       cp -p "$target" "$backup/$relative"
     fi
-    # Replace atomically: write a temp file in the same directory, then rename
-    # it over the target (never write through an existing path or hardlink).
     mkdir -p "$(dirname "$target")"
     PARTIAL="$(mktemp "$(dirname "$target")/.rex-config.XXXXXX")"
     cp -p "${change_sources[$i]}" "$PARTIAL"

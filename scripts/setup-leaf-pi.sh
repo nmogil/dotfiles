@@ -1,31 +1,4 @@
 #!/usr/bin/env bash
-# setup-leaf-pi.sh — install/check Leaf's Pi integration (./dot leaf pi). See
-# docs/leaf.md ("Pi").
-#
-#   ~/.pi/agent/extensions/leaf-review-tools.ts  from templates/leaf/: Leaf's two
-#       review tools, offered only in interactive Pi sessions in Rex/tmux/Herdr.
-#   ~/.agents/skills/<name>/SKILL.md  Leaf's six skills, exactly as the pinned
-#       ~/.local/bin/leaf prints them with `leaf agent skill <name>`.
-#   ~/.pi/agent/extensions/leaf-margin.ts  Leaf's own extension (registers the
-#       tools everywhere); removed, after a backup, only when it starts with the
-#       exact opening comment block `leaf agent setup` writes (Leaf v0.21.1). Any
-#       other file there is refused.
-#
-# PI_CODING_AGENT_DIR must be absolute: ./dot update and doctor run this from
-# HOME, where a relative path would name another directory.
-#
-# The binary must match config/leaf/release.pins (./dot leaf --apply). It runs
-# only as `leaf agent skill <name>`, with an empty temporary HOME and no other
-# environment, so it can't refresh the real Rex config or skill folders. Nothing
-# here runs `leaf agent setup`, which also edits other agents' hooks.
-#
-# Symlinks are refused at every target and at every directory from the Pi agent
-# dir and ~/.agents down. A differing extension or skill is replaced only with
-# --force, after a backup; a skill that is Leaf's own stamped copy of the same
-# text is replaced without it.
-#
-# Exit codes: 0 ok; 1 problem (drift, failed, refused); 2 usage;
-# 3 (--check only) none of these files is installed.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PINS="$ROOT/config/leaf/release.pins"
@@ -38,8 +11,6 @@ AGENTS_DIR="$HOME/.agents"
 SKILLS_DIR="$AGENTS_DIR/skills"
 SKILLS="leaf leaf-plan leaf-review leaf-config leaf-sim leaf-design"
 LEAF="$HOME/.local/bin/leaf"
-# The opening comment block of Leaf's integrations/pi/leaf-margin.ts (v0.21.1),
-# all six lines.
 UPSTREAM_HEADER='/**
  * leaf-margin: hand plans and changes to the person for review in leaf.
  *
@@ -76,7 +47,6 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# pin <KEY>: the value of KEY=value in release.pins. Read as data, never sourced.
 pin() {
   local value
   [ -f "$PINS" ] || die "missing $PINS"
@@ -89,7 +59,6 @@ sha256_of() {
   if command -v sha256sum >/dev/null 2>&1; then sha256sum -- "$1"; else shasum -a 256 -- "$1"; fi | cut -d' ' -f1
 }
 
-# no_links <dir>...: each existing path is a real directory, not a link.
 no_links() {
   local p
   for p in "$@"; do
@@ -98,7 +67,6 @@ no_links() {
   done
 }
 
-# plain_file_or_absent <path>...: each path is absent or a regular file, not a link.
 plain_file_or_absent() {
   local p
   for p in "$@"; do
@@ -107,7 +75,6 @@ plain_file_or_absent() {
   done
 }
 
-# file_state <path> <expected>: missing | current | differs.
 file_state() {
   if [ ! -e "$1" ]; then echo missing
   elif cmp -s "$1" "$2"; then echo current
@@ -115,8 +82,6 @@ file_state() {
   fi
 }
 
-# leaf_stamped <installed> <generated>: the installed skill is `leaf agent
-# setup`'s copy of the same text (its front matter carries Leaf's version stamp).
 leaf_stamped() {
   perl -0777 -pe 's/^metadata:\n  leaf-skill: "[0-9a-f]{16}"\n//m' "$1" | cmp -s - "$2"
 }
@@ -164,14 +129,11 @@ for name in $SKILLS; do
   [ -s "$WORK/skills/$name.md" ] || die "$LEAF agent skill $name printed nothing"
 done
 
-# Decide everything before writing anything.
 problems=0
 writes=()
 sources=()
 notes=()
 saved_as=()
-# plan <target> <source> <state> <label> <backup name>: the backup name is a fixed
-# path inside the run's backup directory, never derived from the target.
 plan() {
   local target="$1" source="$2" state="$3" label="$4" name="$5"
   case "$state" in
@@ -237,8 +199,6 @@ while [ "$i" -lt "${#writes[@]}" ]; do
   no_links "$(dirname "$target")"
   [ ! -L "$target" ] || die "$target became a symlink; stopped"
   if [ -e "$target" ]; then backup_file "$target" "${saved_as[$i]}"; fi
-  # Write beside the target, then rename over it: never write through a link
-  # or into another hard link of the old file.
   PARTIAL="$(mktemp "$(dirname "$target")/.leaf-pi.XXXXXX")" || die "couldn't write in $(dirname "$target")"
   cp "$source" "$PARTIAL" && chmod 644 "$PARTIAL" || die "couldn't stage $target"
   mv -f "$PARTIAL" "$target" || die "couldn't replace $target"

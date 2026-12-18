@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Original Pi overlay: independent of the private third-party scaffold.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source_file="$ROOT/templates/pi-identity/git-identity-preflight.ts"

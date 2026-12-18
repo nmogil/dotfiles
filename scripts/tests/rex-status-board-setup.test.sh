@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# setup-rex-status-board.sh: temp HOME, stub systemctl. Never touches the real
-# systemd user manager.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SETUP="$ROOT/scripts/setup-rex-status-board.sh"
@@ -39,7 +37,6 @@ set +e; out="$(bash "$SETUP" --apply 2>&1)"; rc=$?; set -e
 cat > "$XDG_CONFIG_HOME/rex-status-board/config.json" <<JSON
 {"boards": {"main": {"path": "$T/board.md"}}, "hosts": [{"name": "here", "board": "main"}]}
 JSON
-# A failed first run must leave the timer off.
 STUB_FAIL_START=1 bash "$SETUP" --apply >/dev/null 2>&1 && fail "--apply passed with a failed first run"
 grep -qx -- "--user enable --now rex-status-board.timer" "$STUB_LOG" && fail "timer enabled after a failed first run"
 bash "$SETUP" --apply >/dev/null || fail "--apply failed"

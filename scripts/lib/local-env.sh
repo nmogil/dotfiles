@@ -1,16 +1,5 @@
 #!/usr/bin/env bash
-# local-env.sh — the optional, gitignored local configuration layer.
-#
-# Source this from setup/clone/doctor scripts. It is safe when no local config
-# exists: callers fall back to portable, generic defaults. Local config lives
-# OUTSIDE this repo so private values never get committed:
-#
-#   ${DOTFILES_LOCAL_ENV:-${XDG_CONFIG_HOME:-$HOME/.config}/dotfiles/local.env}
-#
-# See config/dotfiles/local.env.example for the documented keys. This file
-# never prints the contents of local.env; callers should not echo secrets.
 
-# Absolute path to the active local.env (may not exist).
 dotfiles_local_env_path() {
   if [ -n "${DOTFILES_LOCAL_ENV:-}" ]; then
     printf '%s\n' "$DOTFILES_LOCAL_ENV"
@@ -19,8 +8,6 @@ dotfiles_local_env_path() {
   fi
 }
 
-# Source local.env if present. Returns 0 when loaded, 1 when absent.
-# Preserves the caller's existing `allexport` (set -a) state.
 load_local_env() {
   local f rc=0
   f="$(dotfiles_local_env_path)"
@@ -34,8 +21,6 @@ load_local_env() {
   return "$rc"
 }
 
-# A valid workstream bucket token is a single, safe path component: no slash,
-# no dot/dotdot, no glob or shell metacharacters. Only [A-Za-z0-9_-].
 dotfiles_is_valid_bucket_token() {
   local t="$1"
   [ -n "$t" ] || return 1
@@ -45,9 +30,6 @@ dotfiles_is_valid_bucket_token() {
   return 0
 }
 
-# Load local.env (if any) then fill in portable defaults for anything the user
-# did not set. Invalid bucket tokens are dropped with a warning. Call this once,
-# early, in scripts that need the config layer.
 dotfiles_load_config() {
   load_local_env || true
   : "${DOTFILES_REPO_BUCKETS:=personal ventures external}"
@@ -81,7 +63,6 @@ dotfiles_load_config() {
   export DOTFILES_REPO_BUCKETS
 }
 
-# True if $1 is one of the configured workstream buckets.
 dotfiles_is_bucket() {
   local candidate="$1" b had_noglob=0 rc=1
   case "$-" in *f*) had_noglob=1 ;; esac
@@ -93,11 +74,6 @@ dotfiles_is_bucket() {
   return "$rc"
 }
 
-# If local.env supplied a git identity, write it to an included, gitignored
-# local git config (~/.config/git/local.gitconfig — see .gitconfig [include]).
-# Rejects control characters (CR/LF, etc.) to prevent config-line injection and
-# writes the file with owner-only permissions.
-# Returns: 0 wrote identity, 1 no identity configured, 2 invalid identity.
 dotfiles_apply_git_identity() {
   local name="${DOTFILES_GIT_NAME:-}" email="${DOTFILES_GIT_EMAIL:-}"
   [ -n "$name$email" ] || return 1

@@ -1,10 +1,6 @@
 #!/bin/bash
-# -e: exit on error. -E: ERR trap inherited by functions (so `run` failures fire it).
 set -eE
 
-# -----------------------------------------------------------------------------
-# Logging
-# -----------------------------------------------------------------------------
 LOG_FILE="$HOME/.dotfiles-harden-vps-$(date +%Y%m%d-%H%M%S).log"
 exec > >(tee -a "$LOG_FILE") 2>&1
 
@@ -52,9 +48,6 @@ if ! command -v apt-get &> /dev/null; then
     exit 1
 fi
 
-# -----------------------------------------------------------------------------
-# Step 1: unattended-upgrades
-# -----------------------------------------------------------------------------
 section "Step 1: Unattended security upgrades"
 read -rp "Enable automatic security patches? [y/N]: " do_unattended
 if [[ $do_unattended =~ ^[Yy]$ ]]; then
@@ -73,9 +66,6 @@ else
     log "Skipped."
 fi
 
-# -----------------------------------------------------------------------------
-# Step 2: Tailscale
-# -----------------------------------------------------------------------------
 section "Step 2: Tailscale"
 read -rp "Install Tailscale and join tailnet? [y/N]: " do_tailscale
 if [[ $do_tailscale =~ ^[Yy]$ ]]; then
@@ -107,9 +97,6 @@ else
     log "Skipped."
 fi
 
-# -----------------------------------------------------------------------------
-# Step 3: UFW (gated on Tailscale being up)
-# -----------------------------------------------------------------------------
 section "Step 3: UFW firewall"
 
 if ! ip link show tailscale0 &> /dev/null; then
@@ -156,9 +143,6 @@ else
     fi
 fi
 
-# -----------------------------------------------------------------------------
-# Done
-# -----------------------------------------------------------------------------
 section "Hardening Complete"
 log "Finished: $(date)"
 log "Full log saved to: $LOG_FILE"

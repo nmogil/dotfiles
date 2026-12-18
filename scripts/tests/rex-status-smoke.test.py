@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-"""rex-status-smoke: runs the real script against a stateful fake `rex` and a
-stub `pi`. No Rex, Pi runtime, model, or network."""
 import json
 import os
 from pathlib import Path
@@ -12,9 +10,6 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts/rex-status-smoke.py"
 
-# The fake rex replays a scenario: `asking` is what program_status returns
-# before the answer (after `delay` reads), `after` what it returns once the
-# smoke sends Enter. Every call is logged.
 FAKE_REX = r'''#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
@@ -155,7 +150,6 @@ class RexStatusSmokeTest(unittest.TestCase):
         self.assertNotIn("PASS", r.stdout, "the verdict comes after cleanup")
 
     def test_another_pi_dialog_blocked_on_a_question_is_not_enough(self):
-        # Pi's own select/input dialogs also report blocked/question.
         r = self.run_smoke({"asking": [BLOCKED], "after": [DONE], "screen": PROMPT_ECHO + "\n Pick a model\n > haiku"})
         self.assertEqual(r.returncode, 1)
         self.assertIn("not ask_user_question's", r.stdout)
@@ -163,8 +157,6 @@ class RexStatusSmokeTest(unittest.TestCase):
         self.assert_pane_closed()
 
     def test_an_earlier_dialog_then_an_unblocked_questionnaire_is_not_enough(self):
-        # Another dialog reports blocked/question with no questionnaire on screen;
-        # then the questionnaire appears while Pi reports only working.
         r = self.run_smoke({"asking": [BLOCKED], "after": [DONE], "screen": "Pick a model",
                             "asking_later": {"polls": 2, "records": [WORKING], "screen": QUESTIONNAIRE}})
         self.assertEqual(r.returncode, 1)

@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# Merge credential-free Hermes preferences into ~/.hermes/config.yaml.
-# Unknown/local keys are preserved; secrets and runtime state are never copied.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

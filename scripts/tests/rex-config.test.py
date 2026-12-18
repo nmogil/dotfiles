@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Installer behavior tests against the actual Mac Rex config validator."""
 import os
 from pathlib import Path
 import shutil
@@ -111,8 +110,6 @@ class RexConfigTest(unittest.TestCase):
         self.assertNotIn('must not execute', result.stdout + result.stderr)
         self.assertFalse(self.config.exists())
 
-    # --- private overlay -------------------------------------------------
-
     OVERLAY_ACTION = 'rex.action({ name = "overlay_probe", title = "Probe", run = function() end })\n'
 
     def test_overlay_is_installed_beside_init_and_loaded(self):
@@ -129,7 +126,7 @@ class RexConfigTest(unittest.TestCase):
         self.assertFalse((self.config/'README.md').exists())
         self.assertFalse((self.config/'targets.example.json').exists())
         check = self.run_setup('--check')
-        self.assertIn('actions: 2', check.stdout + check.stderr)  # image_paste + overlay_probe
+        self.assertIn('actions: 2', check.stdout + check.stderr)
 
     def test_overlay_can_also_come_from_the_scaffold_sibling(self):
         overlay = self.make_overlay({'dotfiles_private.lua': self.OVERLAY_ACTION})
@@ -139,7 +136,6 @@ class RexConfigTest(unittest.TestCase):
         self.assertTrue((self.config/'dotfiles_private.lua').is_file())
 
     def test_pi_resume_trust_rules_are_in_force(self):
-        # Rex runs a reported resume command only if a rule trusts it; Pi needs ours.
         import json
         T = Path(self.tmp.name) / 'check'
         shutil.copytree(ROOT / 'config/rex', T)
@@ -164,10 +160,6 @@ class RexConfigTest(unittest.TestCase):
             self.assertFalse(ours[name]['rule'].get('flags'), f'{name} must not have a flags table')
 
     def test_pi_resume_rules_load_on_every_installed_rex(self):
-        # Every Rex the Mac has staged (Versions/*): the config loads without
-        # diagnostics, and our three Pi rules are in force whether or not that Rex
-        # ships a built-in `pi` rule. Temp HOME and no autostart: the running
-        # server is never contacted.
         import glob, json
         found = sorted(glob.glob(str(Path.home()/'Library/Application Support/com.superlogical.rex/RexServer'
                                      '/Versions/*/Rex Server.app/Contents/MacOS/rex')))
@@ -206,17 +198,16 @@ class RexConfigTest(unittest.TestCase):
 
     def test_broken_overlay_fails_the_check(self):
         self.make_overlay({'dotfiles_private.lua': 'require("missing_dependency")\n'})
-        self.run_setup('--apply', expected=1)  # staged config check fails loudly
-        self.assertFalse(self.config.exists())  # nothing was installed
+        self.run_setup('--apply', expected=1)
+        self.assertFalse(self.config.exists())
         self.config.mkdir(parents=True)
         (self.config/'keep.lua').write_text('-- unrelated file\n')
         before = self.snapshot()
         result = self.run_setup('--apply', expected=1)
         self.assertIn('nothing installed', result.stderr)
-        self.assertEqual(self.snapshot(), before)  # DEST not modified
+        self.assertEqual(self.snapshot(), before)
 
     def test_staged_check_sees_existing_destination_files(self):
-        # The overlay may rely on files that stay in DEST (machine-local modules).
         self.make_overlay({'dotfiles_private.lua': 'require("machine_local")\n'})
         self.config.mkdir(parents=True)
         (self.config/'machine_local.lua').write_text(self.OVERLAY_ACTION)
@@ -265,7 +256,6 @@ class RexConfigTest(unittest.TestCase):
                 self.assertIn('machine-local', result.stderr)
                 self.assertEqual(allowlist.read_text(), '{"local": {}}\n')
                 self.assertEqual(sorted(p.name for p in self.config.iterdir()), ['transfer-targets.json'])
-        # A valid overlay leaves the existing machine-local allowlist alone.
         shutil.rmtree(Path(self.tmp.name)/'private')
         self.make_overlay({'dotfiles_private.lua': self.OVERLAY_ACTION})
         self.run_setup('--apply')
@@ -273,14 +263,11 @@ class RexConfigTest(unittest.TestCase):
 
     def test_destination_map_collisions_are_refused(self):
         cases = (
-            # Custom config basename equal to an overlay file: same destination twice.
             ('dotfiles_private.lua', {'dotfiles_private.lua': self.OVERLAY_ACTION}),
-            # Case-folded collisions (the Mac filesystem is case-insensitive).
             (None, {'INIT.LUA': '-- hijack\n'}),
             ('Main.lua', {'main.LUA': '-- hijack\n'}),
             (None, {'Rex-Image-Paste/x.lua': '-- hijack\n'}),
             (None, {'REX-IMAGE-PASTE': '-- file where a directory goes\n'}),
-            # File/directory conflict inside the destination map.
             ('probe.lua', {'probe.lua/x.lua': '--\n'}),
         )
         for config_name, files in cases:
@@ -344,10 +331,7 @@ class RexConfigTest(unittest.TestCase):
         self.assertEqual([b.read_text() for b in backups], ['-- mine\n'])
 
 
-    # --- Leaf's managed block ----------------------------------------------
-
     def leaf_block(self, open_line='idle'):
-        """The block `leaf rex install` appends, with a plugin Rex can load."""
         plugin = self.config/'plugins/leaf/init.lua'
         plugin.parent.mkdir(parents=True, exist_ok=True)
         plugin.write_text('return { setup = function() end }\n')
@@ -360,7 +344,6 @@ class RexConfigTest(unittest.TestCase):
 
     @staticmethod
     def leaf_appended(content, block):
-        """init.lua after `leaf rex install`: trailing newlines trimmed, a blank line, the block."""
         return content.rstrip('\n') + '\n\n' + block
 
     def repo_init(self):
@@ -390,7 +373,6 @@ class RexConfigTest(unittest.TestCase):
         self.assertEqual((self.config/'init.lua').read_text(), live)
 
     def test_fresh_apply_keeps_a_leaf_block_that_is_already_there(self):
-        # Leaf installed before the dotfiles: init.lua holds only Leaf's block.
         self.config.mkdir(parents=True)
         block = self.leaf_block()
         (self.config/'init.lua').write_text(block)
@@ -437,7 +419,7 @@ class RexConfigTest(unittest.TestCase):
                 shutil.rmtree(self.config, ignore_errors=True)
                 shutil.rmtree(self.home/'.local', ignore_errors=True)
                 self.run_setup('--apply')
-                self.leaf_block()  # the plugin file, so only the block shape decides
+                self.leaf_block()
                 live = self.leaf_appended(self.repo_init(), block).encode()
                 (self.config/'init.lua').write_bytes(live)
                 self.assertIn('would replace', self.run_setup().stdout)
@@ -451,7 +433,6 @@ class RexConfigTest(unittest.TestCase):
     EVIL = 'error("LEAF_EVIL_EVALUATED")\n'
 
     def assert_drift_never_evaluated(self, live):
-        """live (bytes) in init.lua: drift everywhere, and Rex never runs code it names."""
         (self.config/'init.lua').write_bytes(live)
         outputs = [self.run_setup().stdout]
         self.assertIn('would replace', outputs[0])
@@ -471,7 +452,7 @@ class RexConfigTest(unittest.TestCase):
         evil = self.home/'evil.lua'
         other = self.home/'other/rex/plugins/leaf/init.lua'
         other.parent.mkdir(parents=True)
-        escaped = plugin.replace('/', '\\47')  # the same file, in an escape Leaf never writes
+        escaped = plugin.replace('/', '\\47')
         cases = {
             'another file': good.replace(f'"{plugin}"', f'"{evil}"'),
             'another config dir': good.replace(f'"{plugin}"', f'"{other}"'),
@@ -493,8 +474,6 @@ class RexConfigTest(unittest.TestCase):
                 self.assert_drift_never_evaluated(self.leaf_appended(self.repo_init(), block).encode())
 
     def test_validation_never_loads_the_leaf_plugin(self):
-        # A valid block whose plugin fails if anything loads it: every mode must
-        # still pass, because validation never sees Leaf's block or plugin.
         self.run_setup('--apply')
         block = self.leaf_block()
         (self.config/'plugins/leaf/init.lua').write_text(self.EVIL)
@@ -535,8 +514,6 @@ class RexConfigTest(unittest.TestCase):
 
 @unittest.skipUnless(os.uname().sysname == 'Darwin', 'the installer applies on macOS only')
 class RexConfigStubRexTest(unittest.TestCase):
-    """setup-rex-config.sh against a stub Rex CLI that logs what each check loads."""
-
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)

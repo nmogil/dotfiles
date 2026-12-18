@@ -1,13 +1,8 @@
 #!/usr/bin/env bash
-# Integration test for the public Pi profile installer. Uses a temp HOME and
-# verifies profile separation through the real `./dot pi profiles` entrypoint.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
-# The scaffold is not tracked in this public repo. Use the caller's configured
-# source (or a fork-local templates/pi) and skip cleanly when neither exists —
-# the profile installer cannot run without its source assets.
 # shellcheck source=../lib/local-env.sh
 . "$ROOT/scripts/lib/local-env.sh"
 load_local_env || true

@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Behavior test for Git safety compatibility with pi-auto-permissions.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"

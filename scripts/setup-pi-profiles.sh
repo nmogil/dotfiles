@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# setup-pi-profiles.sh — prepare separate personal and work Pi credential
-# profiles without copying auth, sessions, MCP credentials, or caches.
 set -euo pipefail
 
 script_dir() {
@@ -81,8 +79,6 @@ EOF
   exit 0
 fi
 
-# The scaffold is not tracked in this public repo; resolve it the same way as
-# setup-pi-agent.sh (DOTFILES_PI_SCAFFOLD_DIR, fork-local templates/pi fallback).
 SCAFFOLD="${DOTFILES_PI_SCAFFOLD_DIR:-$ROOT/templates/pi}"
 ACCOUNT_EXTENSION_SOURCE="$SCAFFOLD/agent/extensions/account-profile-indicator.ts"
 PI_ACCOUNT_SKILL_SOURCE="$SCAFFOLD/agent/skills/coding-agent-account-routing/SKILL.md"

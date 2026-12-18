@@ -1,20 +1,3 @@
-"""Pi CLI version checks shared by the Python tooling (and, via the command
-line below, by scripts/lib/pi-cli.sh).
-
-Pi floats to the latest release (``./dot update`` runs ``pi update --self``);
-the dotfiles only require AT LEAST a minimum version. The installed version is
-read from the package's package.json — Pi is never launched to ask, because
-its entry point can write (Node's compile cache, a settings lock) even for
-``--version``, and read-only paths must write nothing.
-
-Version grammar (identical in pi-cli.sh's ``pi_version_at_least``): three
-dot-separated components of 1-6 ASCII digits, nothing else.
-
-Command line: ``python3 -B pi_version.py installed-version <absolute-pi-path>``
-prints the version (exit 0), or a reason on stderr with exit 3 (not a
-supported global npm install, including a package.json that does not name
-the package) or 4 (verified package manifest, version unreadable).
-"""
 from __future__ import annotations
 
 import json
@@ -25,7 +8,6 @@ from pathlib import Path
 
 PACKAGE = "@earendil-works/pi-coding-agent"
 _RELEASE = re.compile(r"([0-9]{1,6})\.([0-9]{1,6})\.([0-9]{1,6})")
-# <prefix>/lib/node_modules/<package>/dist/[bundle/]cli.js — npm's global layout.
 _GLOBAL_CLI = re.compile(r"(/.*)/lib/node_modules/" + re.escape(PACKAGE) + r"/dist/(?:bundle/)?cli\.js")
 
 
@@ -38,7 +20,6 @@ class MetadataUnavailable(ValueError):
 
 
 def parse(version: object) -> tuple[int, int, int]:
-    """Return an x.y.z release version (1-6 ASCII digits each) as a tuple; ValueError otherwise."""
     match = _RELEASE.fullmatch(version) if isinstance(version, str) else None
     if match is None:
         raise ValueError(f"not a release version: {version!r}")
@@ -47,16 +28,14 @@ def parse(version: object) -> tuple[int, int, int]:
 
 
 def at_least(installed: str, minimum: str) -> bool:
-    """True when ``installed`` >= ``minimum`` (numeric, so 1.10.0 > 1.9.0)."""
     return parse(installed) >= parse(minimum)
 
 
 def require(installed: str, minimum: str) -> None:
-    """Raise ValueError with an actionable message unless installed >= minimum."""
     try:
         ok = at_least(installed, minimum)
     except ValueError:
-        parse(minimum)  # a bad minimum is a bad baseline, not a bad install
+        parse(minimum)
         raise ValueError(f"Pi version {installed!r} is not a release version (minimum {minimum}); "
                          "run `pi update --self` (or ./dot update)") from None
     if not ok:
@@ -65,14 +44,6 @@ def require(installed: str, minimum: str) -> None:
 
 
 def package_root(pi_path: str) -> Path:
-    """The package directory behind ``pi_path`` when it is a global npm install.
-
-    ``pi_path`` must be absolute (a relative PATH result could resolve to a
-    different file once run from another directory), executable, resolve to
-    ``<prefix>/lib/node_modules/<package>/dist/[bundle/]cli.js`` with no other
-    node_modules, pnpm, or Vite+ directory in the way, and live in
-    ``<prefix>/bin``. Project-local, pnpm, Vite+, and linked installs fail.
-    """
     def refuse(detail: str) -> NotNpmLayout:
         return NotNpmLayout(f"{pi_path} is not a global npm install of {PACKAGE} ({detail})")
 
@@ -92,13 +63,6 @@ def package_root(pi_path: str) -> Path:
 
 
 def installed_version(pi_path: str) -> str:
-    """The version in package.json of the global npm install behind ``pi_path``.
-
-    The install is only verified once its package.json is readable JSON naming
-    PACKAGE: a missing, unreadable, or non-object manifest, or one naming any
-    other package, is NotNpmLayout (never run). MetadataUnavailable means a
-    verified PACKAGE manifest whose version is not a release version.
-    """
     root = package_root(pi_path)
     manifest = root / "package.json"
 

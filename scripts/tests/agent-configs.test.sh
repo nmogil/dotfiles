@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Isolated, credential-safety and idempotence tests for Herdr/Hermes config sync.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -9,7 +8,6 @@ export HOME="$TMP"
 export XDG_CONFIG_HOME="$TMP/.config"
 export HERMES_HOME="$TMP/.hermes"
 
-# Herdr: install exact portable files, check, and prove drift is detected.
 "$ROOT/scripts/setup-herdr-config.sh" --apply >/dev/null
 "$ROOT/scripts/setup-herdr-config.sh" --check >/dev/null
 printf '\n# drift\n' >> "$XDG_CONFIG_HOME/herdr/config.toml"
@@ -20,9 +18,6 @@ fi
 "$ROOT/scripts/setup-herdr-config.sh" --apply >/dev/null
 "$ROOT/scripts/setup-herdr-config.sh" --check >/dev/null
 
-# Hermes: preserve local-only MCP/auth-shaped content while applying preferences.
-# setup-hermes-config.sh needs PyYAML (python3-yaml on the VPS); skip only this
-# half where it is not installed (for example macOS system Python).
 if python3 -c 'import yaml' 2>/dev/null; then
 mkdir -p "$HERMES_HOME"
 cat > "$HERMES_HOME/config.yaml" <<'YAML'
@@ -61,7 +56,6 @@ else
   printf '%s\n' 'skip Hermes config test (PyYAML not installed for python3; install python3-yaml)'
 fi
 
-# Public templates must remain endpoint/credential free.
 if grep -rIlE 'sk-ant-[A-Za-z0-9]|AKIA[0-9A-Z]{16}|xox[baprs]-|-----BEGIN [A-Z ]*PRIVATE KEY-----|https?://' \
   "$ROOT/templates/hermes" "$ROOT/templates/herdr" | grep -v '/SKILL.md$' >/dev/null; then
   echo "portable agent config template contains secret/endpoint-like data" >&2

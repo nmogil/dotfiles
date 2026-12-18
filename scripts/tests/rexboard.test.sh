@@ -1,7 +1,4 @@
 #!/usr/bin/env bash
-# Tests for scripts/setup-rexboard.sh (./dot rexboard). Hermetic: a temp HOME,
-# a copy of the installer beside a fixture release.pins, a fixture release
-# served over file://, and stub uname/brew on a PATH without the real tools.
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 TMP="$(mktemp -d)"
@@ -18,7 +15,6 @@ REPO="$TMP/repo"; STUB="$TMP/stub"; REL="$TMP/release"
 mkdir -p "$REPO/scripts" "$REPO/config/rexboard" "$STUB" "$REL" || die mkdir
 cp "$ROOT/scripts/setup-rexboard.sh" "$REPO/scripts/" || die "copy installer"
 
-# Fixture release: <archive>/<dir>/rexboard, as upstream packages it.
 ARCHIVE=rexboard-v9.9.9-x86_64-unknown-linux-gnu.tar.gz
 mkdir -p "$TMP/build/rexboard-v9.9.9-x86_64-unknown-linux-gnu" || die build
 printf '#!/bin/sh\necho "rexboard 9.9.9"\n' > "$TMP/build/rexboard-v9.9.9-x86_64-unknown-linux-gnu/rexboard"
@@ -44,8 +40,6 @@ cat > "$STUB/uname" <<'EOF'
 #!/bin/sh
 case "${1:-}" in -m) echo "${STUB_ARCH:-x86_64}" ;; *) echo "${STUB_OS:-Linux}" ;; esac
 EOF
-# brew stub: `--cellar` prints STUB_CELLAR (or fails with STUB_BREW_CELLAR_FAIL);
-# install fails with STUB_BREW_INSTALL_FAIL. Anything else (list, info, upgrade, ...) is logged and fails.
 cat > "$STUB/brew" <<'EOF'
 #!/bin/sh
 echo "brew $*" >> "$STUB_LOG"
@@ -64,9 +58,7 @@ fresh() {
   chmod -R u+w "$HOMEDIR" 2>/dev/null
   rm -rf "$HOMEDIR" "$CELLAR" "$BREWBIN" "$TMP"/ran-*; mkdir -p "$HOMEDIR"; : > "$TMP/calls"; write_pins
 }
-# run <args...>: the installer under a PATH with only the stubs and /usr/bin:/bin.
 CELLAR="$TMP/cellar"; BREWBIN="$TMP/brewbin"
-# brew_has <version>: a fake Homebrew keg, linked onto PATH the way Homebrew links it.
 brew_has() {
   mkdir -p "$CELLAR/rexboard/$1/bin" "$BREWBIN" || die cellar
   printf '#!/bin/sh\ntouch "%s/ran-brew-rexboard"\n' "$TMP" > "$CELLAR/rexboard/$1/bin/rexboard"
@@ -81,7 +73,6 @@ run() {
   RC=$?
 }
 has() { grep -Fq -- "$1" "$OUT"; }
-# no_stage: true when ~/.local/bin holds no leftover .rexboard.* staging file.
 no_stage() {
   local f
   for f in "$HOMEDIR"/.local/bin/.rexboard.*; do [ -e "$f" ] && return 1; done
@@ -89,20 +80,17 @@ no_stage() {
 }
 home_files() { (cd "$HOMEDIR" && find . -mindepth 1 | LC_ALL=C sort); }
 
-# --- usage -------------------------------------------------------------------
 fresh; run --bogus
 [ "$RC" = 2 ] && has "usage" && ok "unknown option exits 2" || bad "unknown option exits 2"
 fresh; run --help
 [ "$RC" = 0 ] && has "usage" && ok "--help prints usage" || bad "--help prints usage"
 
-# --- ./dot passes every flag through ----------------------------------------
 "$ROOT/dot" rexboard --help > "$OUT" 2>&1; RC=$?
 [ "$RC" = 0 ] && has "usage: ./dot rexboard" && ok "./dot rexboard --help reaches the installer with its flag" \
   || bad "./dot rexboard --help reaches the installer with its flag"
 "$ROOT/dot" rexboard --bogus > "$OUT" 2>&1; RC=$?
 [ "$RC" = 2 ] && ok "./dot rexboard passes unknown flags through (exit 2)" || bad "./dot rexboard passes unknown flags through (exit 2)"
 
-# --- Linux: fresh machine ------------------------------------------------------
 fresh; run
 [ "$RC" = 0 ] && has "would install rexboard 9.9.9" && [ -z "$(home_files)" ] \
   && ok "Linux dry-run (default) reports the install and writes nothing" \
@@ -129,7 +117,6 @@ run --dry-run
 [ "$RC" = 0 ] && has "already installed" && ok "Linux dry-run reports an existing match" || bad "Linux dry-run reports an existing match"
 mv "$REL/away" "$REL/$ARCHIVE" || die mv
 
-# --- Linux: verification failures install nothing -----------------------------------
 fresh; write_pins "$(printf '0%.0s' $(seq 1 64))"
 run --apply
 [ "$RC" = 1 ] && has "checksum mismatch" && [ ! -e "$DST" ] && [ -z "$(ls -A "$HOMEDIR/.local/bin" 2>/dev/null)" ] \
@@ -150,7 +137,6 @@ run --check
 [ "$RC" = 1 ] && [ ! -e "$TMP/pwned" ] && ok "release.pins is parsed as data, never executed" \
   || bad "release.pins is parsed as data, never executed"
 
-# --- Linux: an existing binary that is not the pinned build ----------------------------
 fresh; mkdir -p "$HOMEDIR/.local/bin"; printf '#!/bin/sh\ntouch "%s/ran-differing"\n' "$TMP" > "$DST"; chmod 755 "$DST"
 before="$(sha "$DST")"
 run --check
@@ -180,12 +166,10 @@ run --apply --force
 fresh; run --force
 [ "$RC" = 2 ] && ok "--force needs --apply" || bad "--force needs --apply"
 
-# --- Linux: no pinned build for this architecture -------------------------------------
 fresh; STUB_ARCH=aarch64 run --apply
 [ "$RC" = 1 ] && has "no pinned rexboard build for Linux aarch64" && [ -z "$(home_files)" ] \
   && ok "Linux on another architecture is refused" || bad "Linux on another architecture is refused"
 
-# --- macOS: Homebrew owns the install --------------------------------------------------
 fresh; brew_has 0.37.1
 STUB_PATH="$STUB:$BREWBIN" STUB_OS=Darwin STUB_ARCH=arm64 run --check
 [ "$RC" = 0 ] && has "rexboard 0.37.1 installed with Homebrew" \
@@ -238,7 +222,6 @@ fresh; STUB_PATH="$NOBREW" STUB_OS=Darwin STUB_ARCH=arm64 run --apply
 [ "$RC" = 1 ] && has "Homebrew is required" && ok "macOS --apply without Homebrew fails clearly" \
   || bad "macOS --apply without Homebrew fails clearly"
 
-# --- Linux: failures while installing leave the existing binary alone ----------------
 fresh; mkdir -p "$HOMEDIR/.local/bin" "$HOMEDIR/.local/state"; printf '#!/bin/sh\n# hand install\n' > "$DST"; chmod 755 "$DST"
 before="$(sha "$DST")"; : > "$HOMEDIR/.local/state/dotfiles"   # a file where the backup directory must go
 run --apply --force
@@ -267,7 +250,6 @@ fresh; run --apply; mkdir -p "$TMP/otherbin"; printf '#!/bin/sh\n' > "$TMP/other
 STUB_PATH="$STUB:$TMP/otherbin:$HOMEDIR/.local/bin" run --check
 [ "$RC" = 1 ] && has "shadows" && ok "Linux --check flags another rexboard ahead of ~/.local/bin on PATH" \
   || bad "Linux --check flags another rexboard ahead of ~/.local/bin on PATH"
-# A hand install that appears while the release downloads is not overwritten.
 fresh; cat > "$STUB/curl" <<'EOF'
 #!/bin/sh
 out=""; prev=""
@@ -282,14 +264,12 @@ run --apply
   || bad "a binary that appears during the download is never overwritten"
 rm -f "$STUB/curl"
 
-# --- the real pin file is well formed -----------------------------------------------
 grep -Eq '^REXBOARD_LINUX_X86_64_ARCHIVE_SHA256=[0-9a-f]{64}$' "$ROOT/config/rexboard/release.pins" \
   && grep -Eq '^REXBOARD_LINUX_X86_64_BINARY_SHA256=[0-9a-f]{64}$' "$ROOT/config/rexboard/release.pins" \
   && grep -Eq '^REXBOARD_RELEASE_URL=https://github\.com/vanducng/rexboard/releases/download/v[0-9.]+$' "$ROOT/config/rexboard/release.pins" \
   && ok "the committed release.pins pins https URLs and full sha256 checksums" \
   || bad "the committed release.pins pins https URLs and full sha256 checksums"
 
-# doctor flags tracked files that look like secrets (e.g. *.env); the pins must not.
 if git -C "$ROOT" ls-files config/rexboard | grep -iE '(^|/)\.env|\.env($|\.)|secret|credential|\.pem$|id_rsa' >/dev/null; then
   bad "no tracked rexboard file looks secret-sensitive to ./dot doctor"
 else ok "no tracked rexboard file looks secret-sensitive to ./dot doctor"; fi
