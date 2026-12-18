@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Real Git integration tests; no GitHub/Vercel writes or live HOME access."""
 import json
 import os
 from pathlib import Path
@@ -112,7 +111,6 @@ class GuardTest(unittest.TestCase):
         self.cmd('git', 'init', '--bare', '-q', str(sink))
         self.cmd('git', 'remote', 'add', 'sink', str(sink))
         self.cmd('git', 'push', '-q', 'sink', 'HEAD:refs/heads/good')
-        # Construct a historical bad tip without bypassing the commit hook.
         tree = self.cmd('git', 'rev-parse', 'HEAD^{tree}').stdout.strip()
         sha = self.cmd('git', 'commit-tree', tree, '-m', 'bad historical tip',
                        env={'GIT_AUTHOR_EMAIL': BAD}).stdout.strip()
@@ -164,7 +162,6 @@ console.log(JSON.stringify({command, blocked: result?.block === true}));
         self.assertEqual(json.loads(result.stdout), {'command': 'git-identity', 'blocked': True})
 
     def test_included_global_hooks_refused(self):
-        # An existing include, not a directly declared global hooksPath.
         manager = self.home / 'manager.gitconfig'
         manager.write_text('[core]\n    hooksPath = /custom/included/hooks\n')
         self.cmd('git', 'config', '--global', '--add', 'include.path', str(manager))

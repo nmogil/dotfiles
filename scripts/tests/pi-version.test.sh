@@ -1,9 +1,4 @@
 #!/usr/bin/env bash
-# Tests for the shared Pi CLI helpers (scripts/lib/pi-cli.sh): the minimum-version
-# compare (numeric x.y.z, works on macOS /bin/bash 3.2), the global-npm-install
-# check that reads the version from package.json without launching Pi, and the
-# gates that use them through `./dot packages check` and `./dot pi doctor`.
-# Hermetic: temp HOME, stub npm-layout installs, and a PATH without Homebrew.
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -14,7 +9,6 @@ bad() { printf 'FAIL %s\n' "$1"; fail=$((fail+1)); [ -z "${OUT:-}" ] || printf '
 # shellcheck source=../lib/pi-cli.sh
 . "$ROOT/scripts/lib/pi-cli.sh" || { echo "FAIL cannot source scripts/lib/pi-cli.sh"; exit 1; }
 
-# --- pi_version_at_least <installed> <minimum> -----------------------------------
 at_least() { pi_version_at_least "$1" "$2"; }
 expect_yes() { if at_least "$1" "$2"; then ok "$1 >= $2"; else bad "$1 >= $2"; fi; }
 expect_no()  { if at_least "$1" "$2"; then bad "$1 is not >= $2"; else ok "$1 is not >= $2"; fi; }
@@ -30,7 +24,6 @@ expect_no  1.9.0 1.10.0
 expect_yes 1.6.10 1.6.9
 expect_yes 1.08.0 1.7.0      # leading zeros are decimal, not octal
 expect_yes 999999.999999.999999 999999.999999.999998   # 6 digits per component
-# Same grammar as scripts/lib/pi_version.py: ASCII digits, 1-6 per component.
 for junk in '' 1.6 1.6.0.1 v1.6.0 1.6.0-beta.1 'pi 1.6.0' 1.x.0 ' 1.6.0' '1.6.0 ' \
   1234567.0.0 1.0.1234567 99999999999999999999.0.0 '١.٦.٠' '1.６.0' +1.6.0; do
   if at_least "$junk" 0.0.0; then bad "unparsable installed '$junk' is refused"; else ok "unparsable installed '$junk' is refused"; fi
@@ -41,7 +34,6 @@ case "$PI_MIN_VERSION" in
   [0-9]*.[0-9]*.[0-9]*) ok "PI_MIN_VERSION is x.y.z ($PI_MIN_VERSION)" ;;
   *) bad "PI_MIN_VERSION is x.y.z ($PI_MIN_VERSION)" ;;
 esac
-# The Python parser agrees with the bash one on every edge input above.
 agree=1
 for v in 1.6.0 1.08.0 999999.0.0 1234567.0.0 1.6 v1.6.0 1.6.0-beta.1 '١.٦.٠' '1.６.0' +1.6.0 ' 1.6.0'; do
   if at_least "$v" 0.0.0; then b=1; else b=0; fi
@@ -52,7 +44,6 @@ except ValueError: print(0)' "$ROOT/scripts/lib" "$v")"
 done
 [ "$agree" = 1 ] && ok "bash and Python accept exactly the same versions" || bad "bash and Python accept exactly the same versions"
 
-# --- fixtures --------------------------------------------------------------------
 TMP="$(mktemp -d)" || exit 2
 trap 'rm -rf "$TMP"' EXIT
 TMP="$(cd "$TMP" && pwd -P)"
@@ -62,8 +53,6 @@ mkdir -p "$HOME" "$TMP/bin" "$TMP/other" || exit 2
 export DOTFILES_LOCAL_ENV="$TMP/empty.env" DOTFILES_PI_SCAFFOLD_DIR="$TMP/no-scaffold" \
   DOTFILES_PI_CONFIG_DIR="$TMP/no-pi-config" DOTFILES_PI_BLOCKLIST="$TMP/no-blocklist"
 LAUNCHES="$TMP/pi-launches"
-# make_install <package-dir> <bin>: a stub Pi package (every launch is logged)
-# with package.json, reached through the <bin> symlink.
 make_install() {
   mkdir -p "$1/dist/bundle" "$(dirname "$2")" || exit 2
   printf '#!/bin/sh\necho "$*" >> "%s"\necho 0.0.0\n' "$LAUNCHES" > "$1/dist/bundle/cli.js"
@@ -78,13 +67,11 @@ PKGDIR="$TMP/lib/node_modules/@earendil-works/pi-coding-agent"
 make_install "$PKGDIR" "$TMP/bin/pi"
 printf '%s\n' '#!/bin/sh' "echo \"\$*\" >> \"$LAUNCHES\"" 'echo 99.0.0' > "$TMP/other/pi"
 chmod +x "$TMP/other/pi"
-# npm: present (enables the npm.global section); every other package is missing.
 printf '%s\n' '#!/bin/sh' 'exit 1' > "$TMP/bin/npm" && chmod +x "$TMP/bin/npm"
 PY="$(command -v python3)" && ln -s "$PY" "$TMP/bin/python3" || { echo "FAIL python3 is required"; exit 1; }
 HPATH="$TMP/bin:/usr/bin:/bin"
 PKG="@earendil-works/pi-coding-agent"
 
-# --- pi_npm_version <path>: 0 version read, 1 unsupported layout, 2 no metadata ---
 npm_version() { rc=0; pi_npm_version "$1" || rc=$?; }
 npm_version "$TMP/bin/pi"
 [ "$rc" = 0 ] && [ "$PI_NPM_VERSION" = 1.6.1 ] \
@@ -105,7 +92,6 @@ rc=0; (cd "$TMP" && pi_npm_version bin/pi) || rc=$?
 set_version "$PKGDIR" 1.6
 npm_version "$TMP/bin/pi"
 [ "$rc" = 2 ] && ok "an unparsable package.json version is unavailable metadata" || bad "an unparsable package.json version is unavailable metadata (rc=$rc)"
-# Status 2 is only for a verified Pi manifest; anything else is not the install (1).
 printf '{"name": "evil-package", "version": "1.6.1"}\n' > "$PKGDIR/package.json"
 npm_version "$TMP/bin/pi"
 [ "$rc" = 1 ] && printf '%s' "$PI_NPM_PROBLEM" | grep -Fq 'evil-package' \
@@ -123,8 +109,6 @@ npm_version "$TMP/bin/pi"
 set_version "$PKGDIR" 1.6.1
 [ ! -e "$LAUNCHES" ] && ok "pi_npm_version never launches Pi" || bad "pi_npm_version never launches Pi"
 
-# A verifier that cannot run (127) or crashes is "could not verify" (3), never
-# "verified install, unreadable version" (2) — callers may run Pi only on 0/2.
 mkdir -p "$TMP/py127" "$TMP/pycrash" "$TMP/pyempty"
 printf '#!/bin/sh\nexit 127\n' > "$TMP/py127/python3"
 printf '#!/bin/sh\necho "Traceback (most recent call last):" >&2\nexit 1\n' > "$TMP/pycrash/python3"
@@ -144,7 +128,6 @@ printf '%s\n' "$OUT" | grep -F -- "@earendil-works/pi-coding-agent" | grep -Fq "
   && ok "packages check: a broken verifier is a mismatch, not ok" || bad "packages check: a broken verifier is a mismatch, not ok"
 OUT=""
 
-# --- ./dot packages check / pi doctor ------------------------------------------------
 packages() { set_version "$PKGDIR" "$1"; OUT="$(PATH="${2:-$HPATH}" "$ROOT/dot" packages check 2>&1)"; }
 pi_line() { printf '%s\n' "$OUT" | grep -F -- "$PKG"; }
 

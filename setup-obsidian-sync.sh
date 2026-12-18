@@ -1,10 +1,6 @@
 #!/bin/bash
-# -e: exit on error. -E: ERR trap inherited by functions (so `run` failures fire it).
 set -eE
 
-# -----------------------------------------------------------------------------
-# Logging
-# -----------------------------------------------------------------------------
 LOG_FILE="$HOME/.dotfiles-setup-obsidian-sync-$(date +%Y%m%d-%H%M%S).log"
 exec > >(tee -a "$LOG_FILE") 2>&1
 
@@ -29,9 +25,6 @@ echo "  Started: $(date)"
 echo "  Log file: $LOG_FILE"
 echo "================================================================"
 
-# -----------------------------------------------------------------------------
-# Privilege detection
-# -----------------------------------------------------------------------------
 if [ "$(id -u)" -eq 0 ]; then
     SUDO=""
     log "Running as root — no sudo needed"
@@ -46,9 +39,6 @@ if ! command -v apt-get &> /dev/null; then
     exit 1
 fi
 
-# -----------------------------------------------------------------------------
-# Step A: Prerequisite checks
-# -----------------------------------------------------------------------------
 section "Step A: Prerequisite checks"
 
 if ! command -v node &> /dev/null || ! command -v npm &> /dev/null; then
@@ -72,9 +62,6 @@ if [[ ! $has_sub =~ ^[Yy]$ ]]; then
     exit 0
 fi
 
-# -----------------------------------------------------------------------------
-# Step B: Install obsidian-headless globally
-# -----------------------------------------------------------------------------
 section "Step B: Install obsidian-headless"
 
 if command -v ob &> /dev/null; then
@@ -88,13 +75,8 @@ else
     log "Installed: $(ob --version 2>&1 | head -n1)"
 fi
 
-# -----------------------------------------------------------------------------
-# Step C: Login (skip if already logged in)
-# -----------------------------------------------------------------------------
 section "Step C: Obsidian Sync login"
 
-# Detect login state by trying a command that requires auth. If `ob sync-list-remote`
-# succeeds, we're logged in; otherwise fall back to interactive `ob login`.
 if ob sync-list-remote &> /dev/null; then
     log "Already authenticated (sync-list-remote succeeded)"
 else
@@ -109,9 +91,6 @@ else
     log "Login confirmed."
 fi
 
-# -----------------------------------------------------------------------------
-# Step D: Vault selection and local path
-# -----------------------------------------------------------------------------
 section "Step D: Vault selection"
 
 USE_EXISTING=false
@@ -142,7 +121,6 @@ fi
 echo ""
 read -rp "Local vault path [default: $HOME/obsidian]: " LOCAL_PATH
 LOCAL_PATH="${LOCAL_PATH:-$HOME/obsidian}"
-# Expand ~ if user typed it literally
 LOCAL_PATH="${LOCAL_PATH/#\~/$HOME}"
 
 if [ ! -d "$LOCAL_PATH" ]; then
@@ -160,17 +138,11 @@ if ! $USE_EXISTING; then
     echo ""
 fi
 
-# -----------------------------------------------------------------------------
-# Step E: Initial sync (one-shot)
-# -----------------------------------------------------------------------------
 section "Step E: Initial sync"
 log "Running one-shot 'ob sync' to populate $LOCAL_PATH..."
 cd "$LOCAL_PATH"
 run ob sync
 
-# -----------------------------------------------------------------------------
-# Step F: Systemd user unit for continuous sync
-# -----------------------------------------------------------------------------
 section "Step F: Systemd user unit (continuous sync)"
 
 OB_BIN="$(command -v ob || echo /usr/bin/ob)"
@@ -203,7 +175,6 @@ MemoryMax=1G
 WantedBy=default.target
 EOF
 
-# Enable lingering so the user instance keeps running across logout / reboot
 CURRENT_USER="$(whoami)"
 if loginctl show-user "$CURRENT_USER" 2>/dev/null | grep -q '^Linger=yes'; then
     log "Lingering already enabled for $CURRENT_USER"
@@ -226,9 +197,6 @@ else
     log "Investigate with: journalctl --user -u ob-sync -e"
 fi
 
-# -----------------------------------------------------------------------------
-# Step G: Hermes wiring (optional)
-# -----------------------------------------------------------------------------
 section "Step G: Hermes integration"
 
 HERMES_ENV="$HOME/.hermes/.env"
@@ -256,9 +224,6 @@ else
     log "If you install Hermes later, add: OBSIDIAN_VAULT_PATH=$LOCAL_PATH"
 fi
 
-# -----------------------------------------------------------------------------
-# Done
-# -----------------------------------------------------------------------------
 section "Obsidian Sync Setup Complete"
 log "Finished: $(date)"
 echo ""

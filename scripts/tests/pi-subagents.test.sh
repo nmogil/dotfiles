@@ -1,9 +1,4 @@
 #!/usr/bin/env bash
-# Integration test for the public Pi Codex subagent installer. Uses a temp HOME
-# and a fake global npm Pi to verify the exact package pin and the minimum Pi
-# version through `./dot pi subagents`. Uses the private scaffold when one is
-# configured, otherwise a minimal public fixture (placeholder routing assets),
-# so CI exercises the gates too.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -138,7 +133,6 @@ assert "/opt/custom-delegator/packages/pi-herdr" in backup["packages"]
 assert {"source": "npm:pi-herdr@0.0.0"} in backup["packages"]
 PY
 
-# A failed package install must restore the original settings and routing assets.
 FAIL_AGENT="$TMP/.pi/agent-failure"
 mkdir -p "$FAIL_AGENT/pi-codex-subagents" \
   "$FAIL_AGENT/skills/subagent-routing" \
@@ -183,14 +177,12 @@ fi
 printf '%s\n' "$check_output" | grep -Fq "older than the minimum $PI_MIN_VERSION" \
   && printf '%s\n' "$check_output" | grep -Fq "pi update" \
   || { printf '%s\n' "$check_output"; echo "expected the minimum-version failure to say to run pi update" >&2; exit 1; }
-# Newer than the minimum is compatible; versions compare numerically.
 set_pi_version 99.10.0
 check_output="$(HOME="$TMP" PI_CODING_AGENT_DIR="$AGENT_DIR" PI_BIN="$FAKE_PI" \
   PI_TEST_CALLS="$CALLS" "$ROOT/dot" pi subagents --check 2>&1)" \
   || { printf '%s\n' "$check_output"; echo "expected a newer Pi to pass the check" >&2; exit 1; }
 printf '%s\n' "$check_output" | grep -Fq "ok   compatible Pi runtime: 99.10.0 (minimum $PI_MIN_VERSION)" \
   || { printf '%s\n' "$check_output"; echo "expected the check to report the installed version and minimum" >&2; exit 1; }
-# Unreadable metadata and a project-local install (not global npm) both fail.
 set_pi_version 1.6
 if check_output="$(HOME="$TMP" PI_CODING_AGENT_DIR="$AGENT_DIR" PI_BIN="$FAKE_PI" \
   PI_TEST_CALLS="$CALLS" "$ROOT/dot" pi subagents --check 2>&1)"; then

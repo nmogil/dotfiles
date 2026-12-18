@@ -1,12 +1,8 @@
-# Taps
-# homebrew/bundle was deprecated and emptied upstream; `brew bundle` is built in
-# now, so tapping it makes `brew bundle check` fail permanently.
 tap "tw93/tap"
 tap "2389-research/tap"
 tap "jurplel/tap"
 tap "vanducng/tap"
 
-# CLI Tools
 brew "btop"             # Terminal resource monitor (CPU, memory, disk, network, processes)
 brew "ca-certificates"
 brew "flyctl"
@@ -30,20 +26,12 @@ brew "sox"             # Audio processing
 brew "yazi"            # Terminal file manager
 brew "zoxide"          # Smarter cd command
 brew "tw93/tap/mole"   # Mole app
-# Attention board for agent panes across Rex hosts (docs/rexboard.md); upstream ships Apple Silicon only.
 brew "vanducng/tap/rexboard" if Hardware::CPU.arm?
 
-# Optional but useful CLI tools (uncomment if wanted)
-# brew "bat"          # Better cat with syntax highlighting
-# brew "eza"          # Modern ls replacement
 brew "fzf"            # Fuzzy finder
 brew "ripgrep"        # Fast grep
 brew "jq"             # JSON processor
-# brew "htop"         # Better top
-# brew "tldr"         # Simplified man pages
-# brew "tree"         # Directory tree view
 
-# Casks (GUI Applications)
 cask "arc"
 cask "claude-code"
 cask "ghostty"
@@ -52,13 +40,3 @@ cask "ngrok"
 cask "obsidian"
 cask "font-symbols-only-nerd-font"
 cask "jurplel/tap/instant-space-switcher"
-
-# Optional casks (uncomment if wanted)
-# cask "visual-studio-code"
-# cask "iterm2"
-# cask "raycast"      # Spotlight replacement
-# cask "rectangle"    # Window management
-# cask "1password"
-# cask "slack"
-# cask "discord"
-# cask "spotify"

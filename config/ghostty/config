@@ -1,11 +1,6 @@
-# Ghostty config. Reload live with cmd+shift+,
-# Docs: https://ghostty.org/docs/config
-
-# --- Font ---
 font-family = "MesloLGS NF"
 font-size = 12
 
-# --- Window / background ---
 background = 000000
 background-opacity = 0.92
 background-blur = true
@@ -15,16 +10,13 @@ window-width = 3840
 window-save-state = always
 macos-titlebar-style = transparent
 
-# --- macOS keyboard / UX ---
 macos-option-as-alt = true
 mouse-hide-while-typing = true
 copy-on-select = clipboard
 clipboard-trim-trailing-spaces = true
 
-# --- Shell integration (sudo + title are off by default) ---
 shell-integration-features = cursor,sudo,title
 
-# --- Splits ---
 keybind = cmd+/=new_split:right
 keybind = cmd+.=new_split:down
 keybind = cmd+alt+left=goto_split:left
@@ -32,5 +24,4 @@ keybind = cmd+alt+right=goto_split:right
 keybind = cmd+alt+up=goto_split:up
 keybind = cmd+alt+down=goto_split:down
 
-# --- Quick dropdown terminal (global hotkey) ---
 keybind = global:cmd+grave_accent=toggle_quick_terminal

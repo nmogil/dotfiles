@@ -1,8 +1,3 @@
-# Portable, credential-free Hermes preferences.
-# `./dot hermes config --apply` deep-merges these keys into ~/.hermes/config.yaml.
-# Secrets, gateway identities, MCP servers, auth, sessions, memories, and caches
-# remain machine-local and are never copied from this template.
-
 agent:
   clarify_timeout: 600
   coding_context: auto

@@ -1,24 +1,6 @@
 #!/bin/bash
 set -eE
 
-# -----------------------------------------------------------------------------
-# Bulk-clone repos listed in repos.txt into ~/github_repos[/<workstream>]/<repo-name>
-#
-# Format of repos.txt: one repo per line. Optional first field can be a workstream bucket:
-#   personal owner/repo
-#   ventures git@github.com:owner/repo.git
-#   external https://github.com/owner/repo.git
-#
-# Recognized buckets come from DOTFILES_REPO_BUCKETS (default:
-# "personal ventures external"); set your own in ~/.config/dotfiles/local.env.
-# Without a workstream prefix, repos are cloned directly under ~/github_repos.
-#
-# Lines starting with '#' and blank lines are ignored.
-#
-# Requires `gh` (GitHub CLI) to be installed and authenticated:
-#   gh auth login
-# -----------------------------------------------------------------------------
-
 LOG_FILE="$HOME/.dotfiles-clone-repos-$(date +%Y%m%d-%H%M%S).log"
 exec > >(tee -a "$LOG_FILE") 2>&1
 
@@ -69,12 +51,10 @@ SKIPPED=0
 FAILED=0
 
 while IFS= read -r line || [ -n "$line" ]; do
-    # Strip whitespace and skip blanks/comments
     line="$(echo "$line" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
     [ -z "$line" ] && continue
     [[ "$line" =~ ^# ]] && continue
 
-    # Optional workstream prefix keeps repos grouped by context.
     workstream=""
     repo_ref="$line"
     first_field="${line%%[[:space:]]*}"
@@ -84,7 +64,6 @@ while IFS= read -r line || [ -n "$line" ]; do
         repo_ref="$rest"
     fi
 
-    # Extract repo name (last path component, strip .git)
     repo_name="$(basename "$repo_ref" .git)"
     if [ -n "$workstream" ]; then
         target="$TARGET_DIR/$workstream/$repo_name"

@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Current SSH sessions inherited ssh.service's old OOMScoreAdjust=-900.
-# Normalize only root user session scopes; leave system services alone.
 changed=0
 for cgroup_file in /proc/[0-9]*/cgroup; do
   [ -r "$cgroup_file" ] || continue

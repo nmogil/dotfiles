@@ -1,7 +1,4 @@
 #!/usr/bin/env bash
-# doctor.sh — read-only health check for this dotfiles environment.
-# Installs nothing, mutates no system state. Exit 0 on pass/warn; nonzero only
-# on hard failures (not in repo root, or a required repo file is missing).
 set -uo pipefail
 
 script_dir() {
@@ -30,7 +27,6 @@ echo "== dotfiles doctor =="
 echo "repo root: $ROOT"
 echo
 
-# --- repo root & required files (hard failures) ---
 if [ -f "$ROOT/dot" ] && [ -f "$ROOT/setup.sh" ]; then
   PASS "in dotfiles repo root"
 else
@@ -45,7 +41,6 @@ for f in "${required[@]}"; do
   if [ -e "$ROOT/$f" ]; then PASS "config present: $f"; else FAIL "missing required file: $f"; fi
 done
 
-# --- scripts executable ---
 for s in dot setup.sh setup-linux.sh clone-repos.sh harden-vps.sh setup-obsidian-sync.sh scripts/doctor.sh scripts/setup-herdr-config.sh scripts/setup-hermes-config.sh scripts/setup-pi-agent.sh scripts/setup-pi-profiles.sh scripts/setup-pi-subagents.sh scripts/setup-rex-safe-upgrade.sh scripts/setup-rexboard.sh scripts/setup-leaf.sh scripts/setup-leaf-pi.sh scripts/tests/agent-configs.test.sh scripts/tests/local-env.test.sh scripts/tests/pi-git-interceptor.test.sh scripts/tests/pi-profiles.test.sh scripts/tests/pi-scaffold.test.sh scripts/tests/pi-subagents.test.sh; do
   [ -e "$ROOT/$s" ] || continue
   if [ -x "$ROOT/$s" ]; then PASS "executable: $s"; else WARN "not executable: $s (chmod +x $s)"; fi
@@ -100,7 +95,6 @@ if have rex && [ "$(uname -s)" = Linux ]; then
   else
     WARN "rex-safe-upgrade drift (run: ./dot rex install --apply)"
   fi
-  # --autostart=false: never start a server from a read-only check.
   rex_running=$(rex --autostart=false whoami --json 2>/dev/null | sed -n 's/.*"rex_version": *"\([^"]*\)".*/\1/p')
   rex_installed=$(rex version 2>/dev/null | sed -n 's/^rex \([^ ]*\).*/\1/p')
   if [ -z "$rex_running" ]; then
@@ -112,7 +106,6 @@ if have rex && [ "$(uname -s)" = Linux ]; then
   fi
 fi
 
-# rexboard (opt-in): checked only where Rex or rexboard is present.
 if have rex || have rexboard || [ -e "$HOME/.local/bin/rexboard" ]; then
   rexboard_rc=0
   rexboard_msg="$("$ROOT/scripts/setup-rexboard.sh" --check 2>&1)" || rexboard_rc=$?
@@ -123,7 +116,6 @@ if have rex || have rexboard || [ -e "$HOME/.local/bin/rexboard" ]; then
   esac
 fi
 
-# Leaf (opt-in): checked only where Rex or leaf is present.
 if have rex || have leaf || [ -e "$HOME/.local/bin/leaf" ]; then
   leaf_rc=0
   leaf_msg="$("$ROOT/scripts/setup-leaf.sh" --check 2>&1)" || leaf_rc=$?
@@ -134,7 +126,6 @@ if have rex || have leaf || [ -e "$HOME/.local/bin/leaf" ]; then
   esac
 fi
 
-# Leaf's Pi integration (opt-in): checked only where Pi is set up.
 if [ -d "${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}" ]; then
   leaf_pi_rc=0
   leaf_pi_msg="$("$ROOT/scripts/setup-leaf-pi.sh" --check 2>&1)" || leaf_pi_rc=$?
@@ -150,7 +141,6 @@ echo "-- repo buckets under \${GITHUB_REPOS_DIR:-\$HOME/github_repos} --"
 REPOS_DIR="${GITHUB_REPOS_DIR:-$HOME/github_repos}"
 if [ -d "$REPOS_DIR" ]; then
   PASS "repos dir exists: $REPOS_DIR"
-  # Report counts only; bucket names may be private codenames — do not log them.
   bucket_total=0; bucket_present=0
   for b in $DOTFILES_REPO_BUCKETS; do
     bucket_total=$((bucket_total+1))
@@ -169,26 +159,22 @@ if [ -f "$LOCAL_ENV_PATH" ]; then
 else
   WARN "no local override (using portable defaults): $LOCAL_ENV_PATH — see config/dotfiles/local.env.example"
 fi
-# Count configured buckets without printing their (possibly private) names.
 bucket_count=0
 for _b in $DOTFILES_REPO_BUCKETS; do bucket_count=$((bucket_count+1)); done
 PASS "repo buckets configured: $bucket_count (names omitted; see local.env)"
 
 echo
 echo "-- secret hygiene --"
-# repos.txt holds a personal repo list; it must not be tracked.
 if git -C "$ROOT" ls-files --error-unmatch repos.txt >/dev/null 2>&1; then
   FAIL "repos.txt is tracked by git — remove it (it should stay gitignored)"
 else
   PASS "repos.txt not tracked"
 fi
-# The tracked .gitconfig must not carry a personal identity (kept local).
 if grep -qiE '^[[:space:]]*(name|email)[[:space:]]*=' "$ROOT/.gitconfig" 2>/dev/null; then
   FAIL ".gitconfig has a tracked user.name/email — move identity to ~/.config/dotfiles/local.env"
 else
   PASS "no tracked git identity in .gitconfig"
 fi
-# Warn on any tracked env/secret-ish files.
 tracked_secrets="$(git -C "$ROOT" ls-files 2>/dev/null | grep -iE '(^|/)\.env|\.env($|\.)|secret|credential|\.pem$|id_rsa' || true)"
 if [ -n "$tracked_secrets" ]; then
   WARN "tracked files look secret-sensitive:"; printf '        %s\n' $tracked_secrets

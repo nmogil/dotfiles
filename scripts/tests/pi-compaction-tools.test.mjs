@@ -1,10 +1,4 @@
 #!/usr/bin/env node
-// Local integration regression for Pi's native-compaction extension. No real
-// credentials, MCP connections, or provider requests; capture the final payload
-// through Pi's extension seam and stop before its transport sends anything.
-// Optional:
-//   --pi-bin <path> / PI_BIN=<path>          explicit Pi CLI binary (or resolved cli.js)
-//   PI_COMPACTION_EXTENSION=/path/to/index.ts  check another extension release
 import assert from 'node:assert/strict';
 import { accessSync, constants, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -40,7 +34,6 @@ for (let i = 0; i < argv.length; i++) {
   }
 }
 
-// An explicitly requested extension that is missing is a failure, not a skip.
 const explicitExtension = process.env.PI_COMPACTION_EXTENSION;
 if (explicitExtension !== undefined && !existsSync(explicitExtension)) {
   console.error(`FAIL pi-compaction-tools: PI_COMPACTION_EXTENSION does not exist (${explicitExtension})`);
@@ -58,7 +51,7 @@ function resolvePiRoot(candidatePath) {
     return null;
   }
   let root = dirname(dirname(executable));
-  if (root.endsWith('/dist') || root.endsWith('\\dist')) root = dirname(root); // Bundled npm executable.
+  if (root.endsWith('/dist') || root.endsWith('\\dist')) root = dirname(root);
   const pkgPath = join(root, 'package.json');
   const indexPath = join(root, 'dist/index.js');
   if (!existsSync(pkgPath) || !existsSync(indexPath)) return null;
@@ -149,9 +142,6 @@ const extension = await jiti.import(extensionPath, { default: true });
 const cwd = mkdtempSync(join(tmpdir(), 'pi-compaction-tools-'));
 const stop = 'TEST_STOP_BEFORE_NETWORK';
 
-// Baseline Codex model is required on all supported Pi versions; newer models
-// are tested whenever present in the installed Pi catalog and skipped when
-// absent on supported older Pi releases.
 const CODEX_MODELS = [
   { provider: 'openai-codex', id: 'gpt-6.1-sol', required: true },
   { provider: 'openai-codex', id: 'gpt-6.2-sol', required: false },
@@ -160,8 +150,6 @@ const CODEX_MODELS = [
 
 try {
   const runtime = await ModelRuntime.create({ authPath: join(cwd, 'auth.json'), modelsPath: null, modelsStorePath: join(cwd, 'models-store.json'), refreshOnCreate: false });
-  // Fabricated token and loopback endpoint: no real auth files are opened, and a
-  // broken capture hook cannot accidentally send a request to an external host.
   const token = 'test.' + Buffer.from(JSON.stringify({ 'https://api.openai.com/auth': { chatgpt_account_id: 'test-account' } })).toString('base64url') + '.test';
   runtime.registerProvider('openai-codex', { apiKey: token, baseUrl: 'http://127.0.0.1:9' });
 
@@ -188,8 +176,6 @@ try {
     modernManager.appendCompaction('OpenAI Codex native compaction checkpoint (synthetic).', firstKept, 450000, entries.at(-1).data, true);
     const modernEntries = modernManager.getEntries();
 
-    // Fresh sessions cover both old custom-entry recovery and current Pi-owned
-    // compaction entries, with and without a hot reload before the next request.
     for (let pass = 0; pass < 4; pass++) {
       const format = pass < 2 ? 'legacy checkpoint' : 'Pi compaction entry';
       let captured;

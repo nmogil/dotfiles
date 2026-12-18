@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-"""ask-sweep: parsing units, plus full runs against a fake slack CLI, todoist,
-gh, rex and pm-inbox, with fixture Pi session logs. No network or model."""
 import datetime as dt
 import importlib.machinery
 import importlib.util
@@ -30,8 +28,6 @@ def iso(d):
     return d.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
 
-# Draft-creation results as real logs have them: a codemode tool result whose
-# details record the Slack draft-tool calls (args as a JSON string).
 def creation_line(at, results, calls, tool="codemode"):
     return json.dumps({"type": "message", "timestamp": iso(at), "message": {
         "role": "toolResult", "toolName": tool, "content": [{"type": "text", "text": json.dumps(results)}],
@@ -56,7 +52,6 @@ _ids = iter(range(1, 10_000))
 
 
 def call_with_result(at, name, arguments, ok=True, done=None):
-    """An assistant tool call and its result (finished at `done`, default `at`), as two log lines."""
     cid = f"toolu_{next(_ids)}"
     call = json.dumps({"type": "message", "timestamp": iso(at), "message": {"role": "assistant", "content": [
         {"type": "toolCall", "id": cid, "name": name, "arguments": arguments}]}})
@@ -66,7 +61,6 @@ def call_with_result(at, name, arguments, ok=True, done=None):
 
 
 def log_row(at, row, folder, ok=True):
-    """The lane PM writing a row into its _asks.md (an edit that adds it)."""
     return call_with_result(at, "edit", {"path": f"{folder}/_asks.md", "oldText": "## Open\n", "newText": "## Open\n" + row}, ok)
 
 
@@ -136,23 +130,18 @@ class UnitTests(unittest.TestCase):
         self.assertEqual((a["channel"], a["name"]), ("D0DAN00001", "Dan Example"))
         b = sw.draft_destination(log_link_before(NOW, "Dr0BBBBBBBBB", "D0KIMX0001"), "Dr0BBBBBBBBB")
         self.assertEqual((b["channel"], b["name"]), ("D0KIMX0001", None))
-        # Two drafts made by one call: each keeps its own conversation.
         two = creation_line(NOW, {"dan": json.dumps({"draft_id": "Dr0AAAAAAAAA", "channel_info": {"channel_id": "D0DAN00001", "name": "Dan"}}),
                                   "brian": json.dumps({"draft_id": "Dr0CCCCCCCCC", "channel_info": {"channel_id": "D0BRI00001", "name": "Brian"}})},
                             [("D0DAN00001", None), ("D0BRI00001", None)])
         self.assertEqual(sw.draft_destination(two, "Dr0CCCCCCCCC")["name"], "Brian")
         self.assertEqual(sw.draft_destination(two, "Dr0AAAAAAAAA")["name"], "Dan")
-        # A line that merely mentions the id (a grep, a note) isn't a creation result.
         self.assertIsNone(sw.draft_destination('rg -F "Dr0AAAAAAAAA" ~/.pi', "Dr0AAAAAAAAA"))
         self.assertTrue(sw.is_draft_creation(log_info_after(NOW, "Dr0AAAAAAAAA", "D0DAN00001", "Dan")))
-        # The same text in a bash result (someone grepping the logs) doesn't count.
         self.assertFalse(sw.is_draft_creation(log_info_after(NOW, "Dr0AAAAAAAAA", "D0DAN00001", "Dan", tool="bash")))
-        # A search tool quoting a creation result (no draft-tool call recorded) doesn't count.
         quote = json.dumps({"type": "message", "timestamp": iso(NOW), "message": {"role": "toolResult", "toolName": "codemode",
                             "content": [{"type": "text", "text": json.dumps({"draft_id": "Dr0AAAAAAAAA", "channel_info": {
                                 "channel_id": "D0DAN00001"}, "note": "slack_send_message_draft"})}]}})
         self.assertIsNone(sw.draft_destination(quote, "Dr0AAAAAAAAA"))
-        # Two drafts to one DM in different threads: can't be told apart, so ambiguous (flag only).
         amb = creation_line(NOW, {"a": json.dumps({"draft_id": "Dr0EEEEEEEEE", "channel_info": {"channel_id": "D0ONE00001", "name": "One"}}),
                                   "b": json.dumps({"draft_id": "Dr0FFFFFFFFF", "channel_info": {"channel_id": "D0ONE00001", "name": "One"}})},
                             [("D0ONE00001", "1700000000.000001"), ("D0ONE00001", "1700000000.000002")])
@@ -161,11 +150,10 @@ class UnitTests(unittest.TestCase):
     def test_writes_lane_asks_is_exact(self):
         self.assertTrue(sw.writes_lane_asks("path:/v/team/_asks.md", "/v/team"))
         self.assertTrue(sw.writes_lane_asks("path:../../v/team/_asks.md", "/v/team", cwd="/x/y"))
-        self.assertFalse(sw.writes_lane_asks("path:../../v/team/_asks.md", "/v/team"))          # no cwd: unknown
+        self.assertFalse(sw.writes_lane_asks("path:../../v/team/_asks.md", "/v/team"))
         self.assertFalse(sw.writes_lane_asks("path:team/_asks.md", "/srv/live/team", cwd="/elsewhere"))
         self.assertFalse(sw.writes_lane_asks("path:/v/example-team/_asks.md", "/v/team"))
         self.assertFalse(sw.writes_lane_asks("path:/v/team/review.md", "/v/team"))
-        # Bash isn't parsed for write targets at all.
         self.assertFalse(sw.writes_lane_asks("bash:cd /v/team && sed -i s/x/y/ _asks.md", "/v/team"))
 
     def test_pr_refs(self):
@@ -185,7 +173,7 @@ class UnitTests(unittest.TestCase):
         self.assertEqual(sw.decide(2, 2, 0, 0, []), sw.DONE)
         self.assertEqual(sw.decide(1, 2, 0, 0, []), sw.STALE)
         self.assertEqual(sw.decide(0, 0, 1, 1, []), sw.DONE)
-        self.assertEqual(sw.decide(0, 1, 1, 1, []), sw.STALE)      # task done but its draft unsent: not done
+        self.assertEqual(sw.decide(0, 1, 1, 1, []), sw.STALE)
         self.assertEqual(sw.decide(0, 1, 0, 0, [stale]), sw.STALE)
         self.assertIsNone(sw.decide(0, 1, 0, 1, [info]))
 
@@ -352,18 +340,17 @@ class RunTests(unittest.TestCase):
         self.assertIn("## lane-a: 5 checked, 2 look done, 2 may be stale", out)
         self.assertRegex(out, r"\| P-1 \| open \| done \|.*Noah posted in Dan Example.*Noah posted in Brian Example")
         self.assertRegex(out, r"\| P-2 \| open \| stale \|.*widgets #10: dan reviewed \(commented\)")
-        self.assertNotIn("noah reviewed", out)                          # Noah's own review doesn't count
+        self.assertNotIn("noah reviewed", out)
         self.assertRegex(out, r"\| P-3 \| .* \| done \|.*task 6aaaaaaaaaaaaaaa completed")
         self.assertRegex(out, r"\| P-4 \| open \| stale \|.*nothing from Noah in Kim Example.*no tab named hermes:lane-a › Gone tab")
         self.assertRegex(out, r"\| P-5 \| open \| — \|")
-        self.assertNotIn("P-6", out)                                    # answered rows aren't checked
+        self.assertNotIn("P-6", out)
         self.assertIn("lane-b: 0 checked", out)
         self.assertIn("- lane-a → pm-inbox: P-1 looks done", out)
         self.assertFalse(self.inbox.exists(), "dry-run posted to pm-inbox")
         self.assertFalse((self.d / "state").exists(), "dry-run kept state")
 
     def test_works_without_ripgrep(self):
-        """CI runners have no rg: the log scan must not depend on it (it once silently found nothing)."""
         (self.d / "bin" / "rg").write_text("#!/usr/bin/env bash\necho rg-called >> \"$FAKE_LOG.rg\"\nexit 127\n")
         (self.d / "bin" / "rg").chmod(0o755)
         env = dict(os.environ, FAKE_SCENARIO=str(self.d / "scenario.json"), FAKE_LOG=str(self.log),
@@ -376,13 +363,11 @@ class RunTests(unittest.TestCase):
     def test_real_run_posts_once_and_never_edits_asks(self):
         self.assertEqual(self.run_sweep().returncode, 0)
         posts = self.inbox.read_text().splitlines()
-        self.assertEqual(len(posts), 4)                                 # P-1, P-2, P-3, P-4
+        self.assertEqual(len(posts), 4)
         self.assertTrue(all(p.startswith("ask-sweep P-") for p in posts))
         self.assertEqual(self.asks.read_text(), self.asks_text)
-        # Same evidence next run: nothing new is posted.
         self.assertEqual(self.run_sweep().returncode, 0)
         self.assertEqual(len(self.inbox.read_text().splitlines()), 4)
-        # Read-only calls only.
         self.assertTrue(all(a[1] in ("conversations.history", "conversations.replies", "users.info", "users.list")
                             for a in self.calls("slack")))
         self.assertEqual({a[0] for a in self.calls("todoist")}, {"get"})
@@ -390,7 +375,6 @@ class RunTests(unittest.TestCase):
         self.assertIn("sweep lane-a=5 lane-b=0 done=2 stale=2 posted=4", (self.d / "state" / "sweep.log").read_text())
 
     def test_threaded_draft_needs_a_reply_in_its_thread(self):
-        # Noah posts top-level in Kim's DM: not the threaded draft.
         self.scenario["slack"]["D0KIMX0001"].append({"user": NOAH, "ts": f"{(NOW - dt.timedelta(hours=1)).timestamp():.6f}",
                                                      "text": "unrelated"})
         (self.d / "scenario.json").write_text(json.dumps(self.scenario))
@@ -413,8 +397,6 @@ class RunTests(unittest.TestCase):
                                                              "submittedAt": iso(NOW)}]
         (self.d / "scenario.json").write_text(json.dumps(self.scenario))
         self.assertRegex(self.run_sweep("--dry-run").stdout, r"\| P-2 \| open \| — \|")
-        # No filing time in the logs: the sweep's own first sighting (now) stands in,
-        # so a review from before it never counts.
         self.scenario["prs"]["Org/widgets#10"]["reviews"] = [{"author": {"login": "dan"}, "state": "COMMENTED",
                                                              "submittedAt": iso(NOW - dt.timedelta(minutes=5))}]
         (self.d / "scenario.json").write_text(json.dumps(self.scenario))
@@ -430,7 +412,7 @@ class RunTests(unittest.TestCase):
         self.assertIn("only partly read", out)
 
     def test_report_goes_only_to_its_own_folder(self):
-        self.assertEqual(self.run_sweep("--dry-run", "--report", str(self.asks)).returncode, 2)   # no such option
+        self.assertEqual(self.run_sweep("--dry-run", "--report", str(self.asks)).returncode, 2)
         self.assertEqual(self.asks.read_text(), self.asks_text)
         self.assertEqual(self.run_sweep().returncode, 0)
         self.assertTrue((self.d / "state" / "report.md").read_text().startswith("# Ask sweep"))
@@ -444,7 +426,6 @@ class RunTests(unittest.TestCase):
         self.assertTrue(all("--autostart=false" in a for a in inspects))
 
     def test_each_post_is_saved_before_the_next(self):
-        # pm-inbox succeeds once, then fails: the first post must already be on record.
         (self.d / "bin" / "pm-inbox").write_text(
             "#!/usr/bin/env bash\nif [ -e \"$FAKE_INBOX\" ]; then exit 1; fi\nprintf '%s\\n' \"$*\" >> \"$FAKE_INBOX\"\n")
         self.assertEqual(self.run_sweep().returncode, 1)
@@ -452,13 +433,13 @@ class RunTests(unittest.TestCase):
         self.assertEqual(len(posted), 1)
         (self.d / "bin" / "pm-inbox").write_text(FAKE_PM_INBOX)
         self.assertEqual(self.run_sweep().returncode, 0)
-        self.assertEqual(len(self.inbox.read_text().splitlines()), 4)   # 1 + the 3 not yet sent; no repeat
+        self.assertEqual(len(self.inbox.read_text().splitlines()), 4)
 
     def test_unread_machine_and_unknown_status_give_no_tab_signals(self):
         rows = self.asks_text.replace("| lane-a › Gone tab |", "| mac:lane-a › Gone tab |")
         self.asks.write_text(rows)
-        self.assertNotIn("no tab named", self.run_sweep("--dry-run").stdout)   # mac isn't read
-        self.scenario["tabs"] = [["lane-a", "PM", None]]                       # no status time: not idle evidence
+        self.assertNotIn("no tab named", self.run_sweep("--dry-run").stdout)
+        self.scenario["tabs"] = [["lane-a", "PM", None]]
         (self.d / "scenario.json").write_text(json.dumps(self.scenario))
         self.assertNotIn("idle since", self.run_sweep("--dry-run").stdout)
 
@@ -473,7 +454,7 @@ class RunTests(unittest.TestCase):
     def test_source_failure_and_recovery_dont_repost(self):
         self.assertEqual(self.run_sweep().returncode, 0)
         n = len(self.inbox.read_text().splitlines())
-        self.scenario["todoist"] = {}                       # todoist breaks: P-3 evidence disappears
+        self.scenario["todoist"] = {}
         (self.d / "scenario.json").write_text(json.dumps(self.scenario))
         self.run_sweep()
         self.scenario["todoist"] = {"6aaaaaaaaaaaaaaa": {"checked": True, "completed_at": iso(NOW)}}
@@ -493,10 +474,8 @@ class RunTests(unittest.TestCase):
         folder = str(self.asks.parent)
         row = "| P-5 | Nothing to check here | lane-a › PM | x | none | open |"
         with open(self.d / "sessions" / "s1" / "a.jsonl", "a") as f:
-            # A bash write 20h ago: ignored (its target can't be told reliably).
             f.write(call_with_result(NOW - dt.timedelta(hours=20), "bash", {
                 "command": f"cd {folder} && python3 - <<EOF\np='_asks.md'\nopen(p, 'a').write('{row}')\nEOF"}) + "\n")
-            # A read of the exact file 9h ago that shows the row: filed by then.
             cid = "toolu_read_1"
             f.write(json.dumps({"type": "message", "timestamp": iso(NOW - dt.timedelta(hours=9)), "message": {
                 "role": "assistant", "content": [{"type": "toolCall", "id": cid, "name": "read",
@@ -518,7 +497,6 @@ class RunTests(unittest.TestCase):
         tz = sw.ZoneInfo("America/New_York")
         out = self.run_sweep("--dry-run").stdout
         self.assertRegex(out, r"\| P-5 \| open \| — \| " + re.escape(sw.fmt_et(finished, tz)) + r" \|")
-        # An earlier first sighting by the sweep itself wins over a later log entry.
         state = self.d / "state"
         state.mkdir()
         seen = NOW - dt.timedelta(hours=30)
@@ -533,10 +511,8 @@ class RunTests(unittest.TestCase):
         grep = "\n".join([
             call_with_result(early, "bash", {"command": f"grep '{row}' {folder}/_asks.md"}),
             call_with_result(early, "bash", {"command": f"grep '{row}' {folder}/_asks.md | tee /tmp/x.md"}),
-            # An edit that removes the row, and a failed write, don't file it either.
             call_with_result(early, "edit", {"path": f"{folder}/_asks.md", "oldText": row, "newText": ""}),
             log_row(early, row, folder, ok=False),
-            # A successful write to another file that quotes the asks path and the row.
             call_with_result(early, "write", {"path": f"{folder}/review.md", "content": f"See {folder}/_asks.md:\n{row}\n"}),
             call_with_result(early, "bash", {"command": f"p='{folder}/review.md'; s='{row} from {folder}/_asks.md'; open(p, 'w').write(s)"}),
         ])
@@ -546,7 +522,6 @@ class RunTests(unittest.TestCase):
         self.assertNotIn(sw.fmt_et(early, sw.ZoneInfo("America/New_York")), out)
 
     def test_one_reply_confirms_one_draft(self):
-        # Two drafts made in the same thread of one DM; Noah replies once.
         rows = self.asks_text.replace("| P-5 | Nothing to check here |",
                                       "| P-5 | Send `Dr0GGGGGGGGG` and `Dr0HHHHHHHHH` |")
         self.asks.write_text(rows)
@@ -577,23 +552,20 @@ class RunTests(unittest.TestCase):
         self.asks.write_text(rows)
         with open(self.d / "sessions" / "s1" / "a.jsonl", "a") as f:
             f.write(log_info_after(made, "Dr0GGGGGGGGG", "D0DAN00001", "Dan Example") + "\n")
-        # Run 1: Noah's one message in Dan's DM goes to P-1's draft Dr0AAAAAAAAA (first in the file).
         self.assertEqual(self.run_sweep().returncode, 0)
-        # P-1 is closed; run 2 must not hand that same message to P-5's draft.
         self.asks.write_text(rows.replace("| P-1 | Send your drafts: Dan `Dr0AAAAAAAAA` and Brian `Dr0CCCCCCCCC` | lane-a › PM | wait | none | open |",
                                           "| P-1 | Send your drafts: Dan `Dr0AAAAAAAAA` and Brian `Dr0CCCCCCCCC` | lane-a › PM | wait | none | answered |"))
         out = self.run_sweep("--dry-run").stdout
         self.assertNotRegex(out, r"\| P-5 \| open \| done \|")
 
     def test_a_weak_match_never_reserves_a_reply(self):
-        # P-5 names Dan only by name (no draft destination in the logs); P-1's Dan draft is known.
         weak = "| P-5 | Send the draft `Dr0ZZZZZZZZZ`: draft to Dan | lane-a › PM | x | none | open |"
         lines = [l for l in self.asks_text.splitlines() if not l.startswith("| P-5 |")]
         at = next(i for i, l in enumerate(lines) if l.startswith("| P-1 |"))
-        self.asks.write_text("\n".join(lines[:at] + [weak] + lines[at:]) + "\n")   # the weak row is checked first
+        self.asks.write_text("\n".join(lines[:at] + [weak] + lines[at:]) + "\n")
         out = self.run_sweep("--dry-run").stdout
-        self.assertRegex(out, r"\| P-5 \| open \| stale \|.*matched by name")  # the weak match flags
-        self.assertRegex(out, r"\| P-1 \| open \| done \|")                     # and doesn't take Dan's reply
+        self.assertRegex(out, r"\| P-5 \| open \| stale \|.*matched by name")
+        self.assertRegex(out, r"\| P-1 \| open \| done \|")
 
     def test_hard_linked_log_is_refused(self):
         state = self.d / "state"
@@ -613,7 +585,7 @@ class RunTests(unittest.TestCase):
         self.config.write_text(json.dumps(cfg))
         (self.d / "bin" / "pm-inbox").write_text("#!/usr/bin/env bash\nrex --autostart=true session inspect admin || exit 7\n"
                                                   "printf '%s\\n' \"$*\" >> \"$FAKE_INBOX\"\n")
-        self.assertEqual(self.run_sweep().returncode, 1)          # the shim refused, so pm-inbox failed
+        self.assertEqual(self.run_sweep().returncode, 1)
         self.assertFalse(self.inbox.exists())
 
     def test_state_files_never_follow_symlinks(self):
@@ -622,8 +594,8 @@ class RunTests(unittest.TestCase):
         (state / "report.md").symlink_to(self.asks)
         (state / "sweep.log").symlink_to(self.asks)
         r = self.run_sweep()
-        self.assertEqual(self.asks.read_text(), self.asks_text)  # untouched either way
-        self.assertNotEqual(r.returncode, 0)                    # sweep.log symlink refused
+        self.assertEqual(self.asks.read_text(), self.asks_text)
+        self.assertNotEqual(r.returncode, 0)
 
     def test_all_rows_replay_needs_dry_run(self):
         self.assertEqual(self.run_sweep("--all-rows").returncode, 2)

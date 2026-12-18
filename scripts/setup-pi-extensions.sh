@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# Opt-in core extension setup. Sources/config come from the private scaffold;
-# permissions, credentials, model selection, and routing templates stay intact.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 . "$ROOT/scripts/lib/local-env.sh"

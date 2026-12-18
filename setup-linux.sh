@@ -1,12 +1,7 @@
 #!/bin/bash
-# -e: exit on error. -E: ERR trap inherited by functions (so `run` failures fire it).
 set -eE
 
-# -----------------------------------------------------------------------------
-# Logging
-# -----------------------------------------------------------------------------
 LOG_FILE="$HOME/.dotfiles-setup-linux-$(date +%Y%m%d-%H%M%S).log"
-# Mirror everything (stdout + stderr) to the log file
 exec > >(tee -a "$LOG_FILE") 2>&1
 
 ts() { date +%H:%M:%S; }
@@ -21,7 +16,6 @@ section() {
 log()  { echo "  [$(ts)] $*"; }
 run()  { echo "  [$(ts)] \$ $*"; "$@"; }
 
-# Trap any unhandled error and surface where it happened
 trap 'rc=$?; echo ""; echo "✗ FAILED at line $LINENO (exit $rc)"; echo "  Full log: $LOG_FILE"; exit $rc' ERR
 
 echo "================================================================"
@@ -36,9 +30,6 @@ DOTFILES_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$DOTFILES_DIR/scripts/lib/local-env.sh"
 dotfiles_load_config
 
-# -----------------------------------------------------------------------------
-# Privilege detection
-# -----------------------------------------------------------------------------
 if [ "$(id -u)" -eq 0 ]; then
     SUDO=""
     log "Running as root — no sudo needed"
@@ -53,9 +44,6 @@ if ! command -v apt-get &> /dev/null; then
     exit 1
 fi
 
-# -----------------------------------------------------------------------------
-# Install mode
-# -----------------------------------------------------------------------------
 echo ""
 echo "Install mode:"
 echo "  [F]ull   — install every component (default)"
@@ -67,9 +55,6 @@ INTERACTIVE=false
 [[ $MODE =~ ^[Cc]$ ]] && INTERACTIVE=true
 log "Mode: $([ "$INTERACTIVE" = true ] && echo Custom || echo Full)"
 
-# Returns 0 (install) or 1 (skip).
-# In Full mode: always returns 0.
-# In Custom mode: prompts the user with a default of Y.
 should_install() {
     local desc="$1"
     if ! $INTERACTIVE; then
@@ -80,9 +65,6 @@ should_install() {
     [[ -z $resp || $resp =~ ^[Yy]$ ]]
 }
 
-# -----------------------------------------------------------------------------
-# Step 1: Base tools (always installed — needed by everything below)
-# -----------------------------------------------------------------------------
 section "Base tools (apt update + build-essential, curl, git, zsh)"
 run $SUDO apt-get update -y
 run $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y \
@@ -97,17 +79,11 @@ run $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y \
     git \
     zsh
 
-# -----------------------------------------------------------------------------
-# Step 1b: Optional full system upgrade
-# -----------------------------------------------------------------------------
 if should_install "full system upgrade (apt upgrade -y — can take a while)"; then
     section "Full system upgrade"
     run $SUDO env DEBIAN_FRONTEND=noninteractive apt-get upgrade -y
 fi
 
-# -----------------------------------------------------------------------------
-# Step 2: Core CLI tools
-# -----------------------------------------------------------------------------
 if should_install "core CLI tools (tmux, fd, fzf, jq, ripgrep, zoxide, micro, bat, git-delta, just, neofetch, btop)"; then
     section "Core CLI tools"
     run $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y \
@@ -131,9 +107,6 @@ if should_install "core CLI tools (tmux, fd, fzf, jq, ripgrep, zoxide, micro, ba
     fi
 fi
 
-# -----------------------------------------------------------------------------
-# Step 3: Media tools
-# -----------------------------------------------------------------------------
 if should_install "media tools (ffmpeg, imagemagick, ghostscript, poppler, librsvg, p7zip, sox)"; then
     section "Media tools"
     run $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y \
@@ -146,9 +119,6 @@ if should_install "media tools (ffmpeg, imagemagick, ghostscript, poppler, librs
         sox
 fi
 
-# -----------------------------------------------------------------------------
-# Step 3b: MesloLGS NF fonts (only useful on desktop Linux — skip on headless VPS)
-# -----------------------------------------------------------------------------
 if should_install "MesloLGS NF fonts for Powerlevel10k (desktop Linux only — useless on headless VPS)"; then
     section "MesloLGS NF fonts"
     run $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y fontconfig
@@ -167,9 +137,6 @@ if should_install "MesloLGS NF fonts for Powerlevel10k (desktop Linux only — u
     run fc-cache -f
 fi
 
-# -----------------------------------------------------------------------------
-# Step 4: Python
-# -----------------------------------------------------------------------------
 if should_install "Python 3 + pip + venv"; then
     section "Python"
     run $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y \
@@ -178,9 +145,6 @@ if should_install "Python 3 + pip + venv"; then
         python3-venv
 fi
 
-# -----------------------------------------------------------------------------
-# Step 4b: uv (fast Python package manager from Astral)
-# -----------------------------------------------------------------------------
 if should_install "uv (fast Python package/project manager)"; then
     section "uv"
     if command -v uv &> /dev/null; then
@@ -190,9 +154,6 @@ if should_install "uv (fast Python package/project manager)"; then
     fi
 fi
 
-# -----------------------------------------------------------------------------
-# Step 5: GitHub CLI
-# -----------------------------------------------------------------------------
 if should_install "GitHub CLI (gh)"; then
     section "GitHub CLI"
     if command -v gh &> /dev/null; then
@@ -207,27 +168,17 @@ if should_install "GitHub CLI (gh)"; then
     fi
 fi
 
-# -----------------------------------------------------------------------------
-# Step 6: Node.js (LTS via NodeSource)
-# -----------------------------------------------------------------------------
 if should_install "Node.js 22 (via NodeSource)"; then
     section "Node.js 22"
     if command -v node &> /dev/null; then
         log "Node already installed: $(node --version)"
     else
-        # Pinned to v22 (rather than setup_lts.x) so the version doesn't drift
-        # when a new LTS is cut. v22 is the current LTS through April 2027.
-        # Note: no sudo `-E` flag here — it only works when $SUDO=sudo, and breaks
-        # when $SUDO is empty (running as root). NodeSource doesn't need env preserved.
         run bash -c "curl -fsSL https://deb.nodesource.com/setup_22.x | $SUDO bash -"
         run $SUDO apt-get install -y nodejs
         log "Node version: $(node --version)"
     fi
 fi
 
-# -----------------------------------------------------------------------------
-# Step 7: Bun
-# -----------------------------------------------------------------------------
 if should_install "Bun"; then
     section "Bun"
     if [ -d "$HOME/.bun" ]; then
@@ -237,9 +188,6 @@ if should_install "Bun"; then
     fi
 fi
 
-# -----------------------------------------------------------------------------
-# Step 7b: Claude Code CLI (requires Node from Step 6)
-# -----------------------------------------------------------------------------
 if should_install "Claude Code CLI (npm install -g @anthropic-ai/claude-code)"; then
     section "Claude Code CLI"
     if ! command -v npm &> /dev/null; then
@@ -252,9 +200,6 @@ if should_install "Claude Code CLI (npm install -g @anthropic-ai/claude-code)"; 
     fi
 fi
 
-# -----------------------------------------------------------------------------
-# Step 7c: Codex CLI (requires Node from Step 6)
-# -----------------------------------------------------------------------------
 if should_install "Codex CLI (npm install -g @openai/codex)"; then
     section "Codex CLI"
     if ! command -v npm &> /dev/null; then
@@ -267,9 +212,6 @@ if should_install "Codex CLI (npm install -g @openai/codex)"; then
     fi
 fi
 
-# -----------------------------------------------------------------------------
-# Step 7d: Herdr (terminal workspace manager / agent cockpit)
-# -----------------------------------------------------------------------------
 if should_install "Herdr (agent session cockpit — https://herdr.dev)"; then
     section "Herdr"
     if command -v herdr &> /dev/null || [ -x "$HOME/.local/bin/herdr" ]; then
@@ -279,11 +221,6 @@ if should_install "Herdr (agent session cockpit — https://herdr.dev)"; then
     fi
 fi
 
-# -----------------------------------------------------------------------------
-# Step 7e: Herdr integrations/config + optional VPS Hermes config
-# Runs after Claude/Codex install. Hermes is VPS-only and is touched only when
-# DOTFILES_ENABLE_HERMES=1; the default workstation role never invokes it.
-# -----------------------------------------------------------------------------
 if should_install "Herdr integrations (pi, claude, codex; optional VPS hermes) + portable configs"; then
     section "Herdr integrations"
     HERDR_BIN="$(command -v herdr || true)"
@@ -291,7 +228,6 @@ if should_install "Herdr integrations (pi, claude, codex; optional VPS hermes) +
     if [ -z "$HERDR_BIN" ]; then
         log "herdr not found — skipping integrations (re-run after installing Herdr)"
     else
-        # Herdr's installer is idempotent and preserves existing hooks/settings.
         for agent in pi claude codex; do
             if command -v "$agent" &> /dev/null; then
                 run "$HERDR_BIN" integration install "$agent" \
@@ -329,10 +265,6 @@ if should_install "Herdr integrations (pi, claude, codex; optional VPS hermes) +
     fi
 fi
 
-# -----------------------------------------------------------------------------
-# Step 7f: Hunk (terminal diff review TUI for agent workflows)
-# Git core.pager stays delta — Hunk is invoked explicitly, not as default pager.
-# -----------------------------------------------------------------------------
 if should_install "Hunk (npm install -g hunkdiff) + config + Claude/Hermes hunk-review skill"; then
     section "Hunk"
     if ! command -v npm &> /dev/null; then
@@ -352,7 +284,6 @@ if should_install "Hunk (npm install -g hunkdiff) + config + Claude/Hermes hunk-
         fi
         run cp "$HUNK_CONF_SRC" "$HUNK_CONF_DST"
 
-        # Claude Code skill — symlink the copy bundled inside the installed package
         HUNK_SKILL_DIR="$(dirname "$(hunk skill path)")"
         HUNK_SKILL_LINK="$HOME/.claude/skills/hunk-review"
         if [ ! -d "$HUNK_SKILL_DIR" ]; then
@@ -364,7 +295,6 @@ if should_install "Hunk (npm install -g hunkdiff) + config + Claude/Hermes hunk-
             run ln -sfn "$HUNK_SKILL_DIR" "$HUNK_SKILL_LINK"
         fi
 
-        # Hermes skill — non-fatal, mirrors the Herdr skill pattern above
         HUNK_SKILL_URL="https://raw.githubusercontent.com/modem-dev/hunk/main/skills/hunk-review/SKILL.md"
         if [ "$DOTFILES_ENABLE_HERMES" != 1 ]; then
             log "Hermes hunk-review skill skipped (Hermes disabled for this host)"
@@ -379,9 +309,6 @@ if should_install "Hunk (npm install -g hunkdiff) + config + Claude/Hermes hunk-
     fi
 fi
 
-# -----------------------------------------------------------------------------
-# Step 8: lazygit
-# -----------------------------------------------------------------------------
 if should_install "lazygit"; then
     section "lazygit"
     if command -v lazygit &> /dev/null; then
@@ -407,9 +334,6 @@ if should_install "lazygit"; then
     fi
 fi
 
-# -----------------------------------------------------------------------------
-# Step 8b: rexboard (pinned release, checksum-verified; see docs/rexboard.md)
-# -----------------------------------------------------------------------------
 if should_install "rexboard (agent attention board for Rex)"; then
     section "rexboard"
     if [ "$(uname -m)" = x86_64 ]; then
@@ -420,9 +344,6 @@ if should_install "rexboard (agent attention board for Rex)"; then
     fi
 fi
 
-# -----------------------------------------------------------------------------
-# Step 8c: Leaf (pinned release, checksum-verified; see docs/leaf.md)
-# -----------------------------------------------------------------------------
 if should_install "Leaf (document/diff reader; Rex palette panes on this host run it)"; then
     section "Leaf"
     if [ "$(uname -m)" = x86_64 ]; then
@@ -433,9 +354,6 @@ if should_install "Leaf (document/diff reader; Rex palette panes on this host ru
     fi
 fi
 
-# -----------------------------------------------------------------------------
-# Step 9: flyctl
-# -----------------------------------------------------------------------------
 if should_install "flyctl"; then
     section "flyctl"
     if command -v flyctl &> /dev/null || command -v fly &> /dev/null; then
@@ -445,9 +363,6 @@ if should_install "flyctl"; then
     fi
 fi
 
-# -----------------------------------------------------------------------------
-# Step 9b: ngrok (apt repo)
-# -----------------------------------------------------------------------------
 if should_install "ngrok (tunnels localhost to a public URL)"; then
     section "ngrok"
     if command -v ngrok &> /dev/null; then
@@ -462,9 +377,6 @@ if should_install "ngrok (tunnels localhost to a public URL)"; then
     fi
 fi
 
-# -----------------------------------------------------------------------------
-# Step 10: Docker Compose plugin (only if Docker is present)
-# -----------------------------------------------------------------------------
 if should_install "Docker Compose plugin (only if docker is installed)"; then
     section "Docker Compose plugin"
     if command -v docker &> /dev/null; then
@@ -478,9 +390,6 @@ if should_install "Docker Compose plugin (only if docker is installed)"; then
     fi
 fi
 
-# -----------------------------------------------------------------------------
-# Step 11: lazydocker
-# -----------------------------------------------------------------------------
 if should_install "lazydocker"; then
     section "lazydocker"
     if command -v lazydocker &> /dev/null; then
@@ -506,9 +415,6 @@ if should_install "lazydocker"; then
     fi
 fi
 
-# -----------------------------------------------------------------------------
-# Step 12: yazi (cargo only — skipped if cargo missing)
-# -----------------------------------------------------------------------------
 if should_install "yazi (terminal file manager — requires cargo)"; then
     section "yazi"
     if command -v yazi &> /dev/null; then
@@ -520,9 +426,6 @@ if should_install "yazi (terminal file manager — requires cargo)"; then
     fi
 fi
 
-# -----------------------------------------------------------------------------
-# Step 13: Oh My Zsh + plugins + Powerlevel10k
-# -----------------------------------------------------------------------------
 if should_install "Oh My Zsh + zsh plugins + Powerlevel10k theme"; then
     section "Oh My Zsh + plugins + Powerlevel10k"
 
@@ -554,9 +457,6 @@ if should_install "Oh My Zsh + zsh plugins + Powerlevel10k theme"; then
     fi
 fi
 
-# -----------------------------------------------------------------------------
-# Step 14: Copy dotfiles (.zshrc, .p10k.zsh, .gitconfig, .tmux.conf)
-# -----------------------------------------------------------------------------
 if should_install "config files (.zshrc, .p10k.zsh, .gitconfig, .tmux.conf — backs up existing)"; then
     section "Config files"
     TIMESTAMP=$(date +%Y%m%d%H%M%S)
@@ -593,9 +493,6 @@ if should_install "config files (.zshrc, .p10k.zsh, .gitconfig, .tmux.conf — b
     fi
 fi
 
-# -----------------------------------------------------------------------------
-# Step 15: chsh to zsh
-# -----------------------------------------------------------------------------
 if [ "$SHELL" != "$(command -v zsh)" ]; then
     section "Default shell"
     read -rp "Set zsh as your default shell? [y/N]: " set_zsh
@@ -604,9 +501,6 @@ if [ "$SHELL" != "$(command -v zsh)" ]; then
     fi
 fi
 
-# -----------------------------------------------------------------------------
-# Step 16: SSH key
-# -----------------------------------------------------------------------------
 if [ ! -f ~/.ssh/id_ed25519 ]; then
     section "SSH key"
     read -rp "Generate ed25519 SSH key for GitHub? [y/N]: " gen_ssh
@@ -622,9 +516,6 @@ if [ ! -f ~/.ssh/id_ed25519 ]; then
     fi
 fi
 
-# -----------------------------------------------------------------------------
-# Done
-# -----------------------------------------------------------------------------
 section "Setup Complete"
 log "Finished: $(date)"
 log "Full log saved to: $LOG_FILE"

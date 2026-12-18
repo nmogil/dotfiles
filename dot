@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# dot — control surface for this dotfiles repo. Thin wrapper around the existing
-# scripts; it locates them and dispatches, it does not duplicate their logic.
 set -euo pipefail
 
 script_path() {
@@ -14,15 +12,10 @@ script_path() {
   cd -P "$(dirname "$src")" && pwd
 }
 
-# Repo root = dir this script lives in, resolving symlinks portably enough for
-# Linux and macOS so `dot` can later be linked onto PATH.
 DOT_ROOT="$(script_path)"
 
-# Optional local config layer (defines functions only; no side effects at source
-# time). Lets pi_doctor honor DOTFILES_PI_BLOCKLIST from ~/.config/dotfiles/local.env.
 # shellcheck source=scripts/lib/local-env.sh
 [ -f "$DOT_ROOT/scripts/lib/local-env.sh" ] && . "$DOT_ROOT/scripts/lib/local-env.sh"
-# Pi CLI helpers: PI_MIN_VERSION, pi_version_at_least, pi_npm_version.
 # shellcheck source=scripts/lib/pi-cli.sh
 . "$DOT_ROOT/scripts/lib/pi-cli.sh"
 
@@ -126,8 +119,6 @@ packages_check() {
     while read -r pkg; do
       pkg="${pkg%%#*}"; pkg="$(echo "$pkg" | tr -d '[:space:]')"; [ -n "$pkg" ] || continue
       if [ "$pkg" = "$PI_PACKAGE" ] || [ "$pkg" = "$PI_PACKAGE@latest" ]; then
-        # Pi floats to the latest release; require a global npm install of at
-        # least PI_MIN_VERSION (read from package.json; Pi is never launched).
         pi_path="$(command -v pi 2>/dev/null || true)"
         pi_rc=0; [ -z "$pi_path" ] || pi_npm_version "$pi_path" || pi_rc=$?
         case "$pi_path" in
@@ -154,9 +145,6 @@ packages_check() {
 pi_doctor() {  # read-only checks for the Pi agent scaffold; never writes
   local dest="${PI_HOME:-$HOME/.pi}" offender pi_bin pi_rc scaffold
   echo "== pi doctor =="
-  # The scaffold is not tracked in this public repo (unlicensed upstream; see
-  # docs/licensing.md). Resolve it from local.env, falling back to a fork-local
-  # templates/pi/ if one exists.
   declare -F load_local_env >/dev/null 2>&1 && { load_local_env || true; }
   scaffold="${DOTFILES_PI_SCAFFOLD_DIR:-$DOT_ROOT/templates/pi}"
   local baseline="${DOTFILES_PI_CONFIG_DIR:-$(dirname "$scaffold")/pi-config}"
@@ -225,10 +213,6 @@ pi_doctor() {  # read-only checks for the Pi agent scaffold; never writes
   else
     echo "  --   \$PI_HOME not present: $dest (opt-in; ./dot pi scaffold --apply)"
   fi
-  # Guard: the scaffold's example files must not carry real secrets/private URLs.
-  # Generic secret shapes are checked here; project-specific private endpoint/
-  # token patterns stay in a local, gitignored blocklist so the public repo does
-  # not enumerate them. See config/dotfiles/local.env.example (DOTFILES_PI_BLOCKLIST).
   local pattern blocklist rc=0 line lineno=0 grc valid_extra=""
   pattern='sk-ant-[A-Za-z0-9]|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]+|-----BEGIN [A-Z ]*PRIVATE KEY-----'
   blocklist="${DOTFILES_PI_BLOCKLIST:-${XDG_CONFIG_HOME:-$HOME/.config}/dotfiles/pi-scaffold-blocklist.txt}"
@@ -237,8 +221,6 @@ pi_doctor() {  # read-only checks for the Pi agent scaffold; never writes
       lineno=$((lineno+1))
       case "$line" in ''|[[:space:]]*'#'*|'#'*) continue ;; esac
       [ -n "${line//[[:space:]]/}" ] || continue
-      # grep -E: 0 match, 1 no-match, >=2 error (invalid regex). Test against
-      # empty input so only regex validity is exercised.
       grc=0
       printf '' | grep -E -- "$line" >/dev/null 2>&1 || grc=$?
       if [ "$grc" -ge 2 ]; then

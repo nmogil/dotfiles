@@ -1,14 +1,6 @@
 #!/usr/bin/env bash
-# Tests for scripts/setup-leaf.sh (./dot leaf). Hermetic: a temp HOME, a copy
-# of the installer beside a fixture release.pins, fixture releases served over
-# file://, stub uname/id/rex, and temp directories standing in for
-# /usr/local/bin and the rest of the default PATH. The test user stands in for
-# root as a trusted owner (DOTFILES_LEAF_TRUSTED_UID).
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-# A physical path with no group/world-writable directory above it: the installer
-# refuses links and shared directories above a binary it puts on root's PATH. A
-# shared /tmp (as on CI runners) is, so use HOME there.
 TMP="$(cd -P "$(mktemp -d)" && pwd -P)"
 if perl -MFile::Basename -e 'my $d = dirname(shift); while (1) { my @s = lstat($d) or exit 0;
     exit 0 if $s[2] & 022; last if $d eq "/"; $d = dirname($d) } exit 1' "$TMP"; then
@@ -30,9 +22,6 @@ mkdir -p "$REPO/scripts/lib" || die mkdir
 cp "$ROOT/scripts/setup-leaf.sh" "$REPO/scripts/" || die "copy installer"
 cp "$ROOT/scripts/lib/leaf-rex-block.pl" "$REPO/scripts/lib/" || die "copy classifier"
 
-# Fixture releases: a top-level leaf (as upstream packages it) that logs its
-# argv and environment, and on `rex install` writes its plugin and appends the
-# block exactly as `leaf rex install` does.
 build() {  # build <triple>
   local dir="$TMP/build-$1"
   mkdir -p "$dir" || die build
@@ -95,8 +84,6 @@ fresh() {
   rm -rf "$HOMEDIR" "$LINKDIR" "$SYSBIN" "$LEAF_CALLS" "$TMP/rex-calls"
   mkdir -p "$HOMEDIR" "$LINKDIR" "$SYSBIN"; write_pins
 }
-# run <args...>: the installer under a PATH with only the stubs and /usr/bin:/bin,
-# killed after 60 seconds so a hang fails the test instead of the suite.
 run() {
   (cd "$TMP" && perl -e 'alarm shift @ARGV; exec @ARGV or die "exec: $!\n"' 60 env -i HOME="$HOMEDIR" PATH="${STUB_PATH:-$STUB}:/usr/bin:/bin" \
     STUB_OS="${STUB_OS:-Linux}" STUB_ARCH="${STUB_ARCH:-x86_64}" STUB_UID="${STUB_UID:-1000}" \
@@ -119,7 +106,6 @@ rex_config_with() {  # rex_config_with <content>: a live Rex config
   mkdir -p "$(dirname "$CONFIG")" && printf '%s' "$1" > "$CONFIG" || die "rex config"
 }
 
-# --- usage -------------------------------------------------------------------
 fresh; run --bogus
 [ "$RC" = 2 ] && has "usage" && ok "unknown option exits 2" || bad "unknown option exits 2"
 fresh; run --help
@@ -127,14 +113,12 @@ fresh; run --help
 fresh; run --force
 [ "$RC" = 2 ] && ok "--force needs --apply" || bad "--force needs --apply"
 
-# --- ./dot passes every flag through ----------------------------------------
 "$ROOT/dot" leaf --help > "$OUT" 2>&1; RC=$?
 [ "$RC" = 0 ] && has "usage: ./dot leaf" && ok "./dot leaf --help reaches the installer with its flag" \
   || bad "./dot leaf --help reaches the installer with its flag"
 "$ROOT/dot" leaf --bogus > "$OUT" 2>&1; RC=$?
 [ "$RC" = 2 ] && ok "./dot leaf passes unknown flags through (exit 2)" || bad "./dot leaf passes unknown flags through (exit 2)"
 
-# --- Linux: fresh machine ----------------------------------------------------
 fresh; run
 [ "$RC" = 0 ] && has "would install leaf 9.9.9" && has "Rex remote panes" && ! has "sudo" && ! has "ln -s" \
   && [ -z "$(home_files)" ] && [ -z "$(ls -A "$LINKDIR")" ] \
@@ -164,7 +148,6 @@ STUB_UID=0 run --apply
 mv "$REL/away" "$REL/leaf-x86_64-unknown-linux-gnu.tar.gz" || die mv
 leaf_ran && bad "Linux never runs leaf" || ok "Linux never runs leaf"
 
-# --- Linux: the default PATH -----------------------------------------------------
 fresh; run --apply
 [ "$RC" = 0 ] && [ "$(sha "$DST")" = "$LINUX_BINARY_SHA" ] && [ -z "$(ls -A "$LINKDIR")" ] \
   && has "not root" && has "Rex remote panes" && ! has "sudo" && ! has "ln -s" \
@@ -245,7 +228,6 @@ STUB_UID=0 run --apply --force
 [ "$RC" = 1 ] && [ "$(cat "$LINKDIR/leaf")" = copy ] && ok "Linux --apply --force never overwrites a file on the default PATH" \
   || bad "Linux --apply --force never overwrites a file on the default PATH"
 
-# --- PATH order: one lookup, one rule, for the shadow check and the Linux check ----
 fresh; STUB_UID=0 run --apply
 STUB_PATH="$STUB:$LINKDIR:$HOMEDIR/.local/bin" STUB_UID=0 run --check
 [ "$RC" = 0 ] && ! has "shadows" && ok "Linux --check accepts root's link when /usr/local/bin precedes ~/.local/bin on PATH" \
@@ -265,7 +247,6 @@ STUB_PATH="$STUB" mac --check
 [ "$RC" = 0 ] && ! has "shadows" && ok "macOS --check passes when ~/.local/bin is absent from PATH and nothing shadows it" \
   || bad "macOS --check passes when ~/.local/bin is absent from PATH and nothing shadows it"
 
-# --- Linux: verification failures install nothing ----------------------------
 fresh; write_pins "$(printf '0%.0s' $(seq 1 64))"
 STUB_UID=0 run --apply
 [ "$RC" = 1 ] && has "checksum mismatch" && [ ! -e "$DST" ] && [ -z "$(ls -A "$HOMEDIR/.local/bin" 2>/dev/null)" ] \
@@ -287,7 +268,6 @@ run --check
 [ "$RC" = 1 ] && [ ! -e "$TMP/pwned" ] && ok "release.pins is parsed as data, never executed" \
   || bad "release.pins is parsed as data, never executed"
 
-# --- Linux: an existing binary that is not the pinned build ----------------------
 fresh; mkdir -p "$HOMEDIR/.local/bin"; printf '#!/bin/sh\ntouch "%s/ran-differing"\n' "$TMP" > "$DST"; chmod 755 "$DST"
 before="$(sha "$DST")"
 run --check
@@ -331,7 +311,6 @@ fresh; STUB_UID=0 run --apply; mkdir -p "$TMP/otherbin"; printf '#!/bin/sh\n' > 
 STUB_PATH="$STUB:$TMP/otherbin:$HOMEDIR/.local/bin" run --check
 [ "$RC" = 1 ] && has "shadows" && ok "Linux --check flags another leaf ahead of ~/.local/bin on PATH" \
   || bad "Linux --check flags another leaf ahead of ~/.local/bin on PATH"
-# A hand install that appears while the release downloads is not overwritten.
 fresh; cat > "$STUB/curl" <<'EOF'
 #!/bin/sh
 mkdir -p "$HOME/.local/bin" && printf 'raced\n' > "$HOME/.local/bin/leaf"
@@ -347,7 +326,6 @@ fresh; STUB_ARCH=aarch64 run --apply
 [ "$RC" = 1 ] && has "no pinned leaf build for Linux aarch64" && [ -z "$(home_files)" ] \
   && ok "Linux on another architecture is refused" || bad "Linux on another architecture is refused"
 
-# --- macOS: pinned binary + Rex palette block -----------------------------------
 fresh; rex_config_with '-- dotfiles init.lua
 '
 mac
@@ -401,8 +379,6 @@ mac --apply
   && ok "macOS --apply treats a block naming another leaf as malformed (same rules as ./dot rex config)" \
   || bad "macOS --apply treats a block naming another leaf as malformed (same rules as ./dot rex config)"
 
-# Leaf writes init.lua and plugins/leaf/init.lua with plain writes that follow
-# links, and reads an unreadable or non-UTF-8 init.lua as empty.
 preflight() {  # preflight <name> <setup-command...>: leaf rex install must not run
   local name="$1"; shift
   fresh; rex_config_with '-- dotfiles init.lua
@@ -438,7 +414,6 @@ if [ "$REAL_UID" != 0 ]; then
 fi
 preflight "plugins is a file" p_plugin_dir_is_file
 
-# Non-regular init.lua: refused before anything opens it (a FIFO would block).
 for kind in fifo directory; do
   fresh; mkdir -p "$HOMEDIR/.config/rex"
   if [ "$kind" = fifo ]; then mkfifo "$CONFIG" || die mkfifo; else mkdir "$CONFIG" || die mkdir; fi
@@ -493,7 +468,6 @@ fresh; STUB_OS=Darwin STUB_ARCH=x86_64 run --apply
 
 cat "$LEAF_CALLS" "$TMP/leaf-calls-all" 2>/dev/null | grep -q 'agent' && bad "leaf agent setup is never run" || ok "leaf agent setup is never run"
 
-# --- the real pin file is well formed ----------------------------------------
 pins="$ROOT/config/leaf/release.pins"
 version="$(sed -n 's/^LEAF_VERSION=//p' "$pins")"
 if grep -Eq '^LEAF_VERSION=[0-9]+\.[0-9]+\.[0-9]+$' "$pins" \

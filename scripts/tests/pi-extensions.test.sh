@@ -1,7 +1,4 @@
 #!/usr/bin/env bash
-# Exercise the real dot entrypoint with isolated settings and a fake global npm
-# Pi. Uses the private scaffold when one is configured, otherwise a minimal
-# public fixture with the same reviewed package pins, so CI runs it too.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 . "$ROOT/scripts/lib/local-env.sh"
@@ -32,14 +29,12 @@ fi
 export DOTFILES_PI_SCAFFOLD_DIR="$SCAFFOLD"
 : > "$TMP/empty.env"
 export DOTFILES_LOCAL_ENV="$TMP/empty.env" PI_HOME="$TMP/.pi"
-# A global npm install: <prefix>/bin/pi -> ../lib/node_modules/<pkg>/dist/bundle/cli.js.
 PI_CLI="$TMP/lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"
 PI_PACKAGE_JSON="$TMP/lib/node_modules/@earendil-works/pi-coding-agent/package.json"
 export PI_BIN="$TMP/bin/pi" PI_TEST_CALLS="$TMP/calls"
 set_pi_version() {
   printf '{"name": "@earendil-works/pi-coding-agent", "version": "%s"}\n' "$1" > "$PI_PACKAGE_JSON"
 }
-# The scaffold's Pi dependency is the minimum; the fake Pi starts there.
 PI_MINIMUM="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["dependencies"]["@earendil-works/pi-coding-agent"])' "$SCAFFOLD/package.json")"
 AGENT="$PI_HOME/agent"
 export PI_CODING_AGENT_DIR="$AGENT"
@@ -85,7 +80,6 @@ test ! -e "$AGENT/backups"
 if "$ROOT/dot" pi extensions --check >/dev/null; then
   echo 'expected missing extension pins to fail check' >&2; exit 1
 fi
-# A Pi older than the minimum is refused before anything is installed.
 set_pi_version 0.0.1
 if older_out="$("$ROOT/dot" pi extensions --apply 2>&1)"; then
   echo 'expected a Pi older than the minimum to be refused' >&2; exit 1
@@ -100,13 +94,11 @@ if "$ROOT/dot" pi extensions --apply >/dev/null 2>&1; then
   echo 'expected an unparsable Pi version to be refused' >&2; exit 1
 fi
 test ! -e "$PI_TEST_CALLS"
-# The Pi CLI itself (not a global npm bin) is not a supported install.
 set_pi_version "$PI_MINIMUM"
 if PI_BIN="$PI_CLI" "$ROOT/dot" pi extensions --apply >/dev/null 2>&1; then
   echo 'expected a Pi outside <prefix>/bin to be refused' >&2; exit 1
 fi
 test ! -e "$PI_TEST_CALLS"
-# Newer than the minimum is accepted (numeric compare: minor + 10).
 newer="$(python3 -c 'import sys; a, b, c = map(int, sys.argv[1].split(".")); print(f"{a}.{b + 10}.0")' "$PI_MINIMUM")"
 set_pi_version "$newer"
 "$ROOT/dot" pi extensions --apply >/dev/null
@@ -195,7 +187,6 @@ assert "npm:@ogulcancelik/pi-codex-compaction" in settings["packages"]
 assert settings["compaction"] == {"enabled": False, "reserveTokens": 123, "custom": "keep"}
 PY
 test "$(wc -l < "$PI_TEST_CALLS")" -eq 8
-# A future installed compaction release must not be downgraded or repinned.
 printf '%s\n' '{"version":"0.1.8"}' > "$AGENT/npm/node_modules/@ogulcancelik/pi-codex-compaction/package.json"
 "$ROOT/dot" pi extensions --apply >/dev/null
 "$ROOT/dot" pi extensions --check >/dev/null

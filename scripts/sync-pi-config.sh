@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Portable personal Pi settings/resources; no credential or profile mirroring.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 . "$ROOT/scripts/lib/local-env.sh"

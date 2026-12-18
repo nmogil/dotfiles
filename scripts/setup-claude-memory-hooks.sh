@@ -1,8 +1,4 @@
 #!/usr/bin/env bash
-# setup-claude-memory-hooks.sh — wire claude-memory-compiler capture hooks into
-# ~/.claude/settings.json (SessionStart / PreCompact / SessionEnd) so Claude
-# Code conversations flush into the knowledge base. Opt-in; not run by setup.sh.
-# See docs/claude-memory-compiler.md.
 set -euo pipefail
 
 script_dir() {
@@ -25,9 +21,6 @@ COMPILER_DIR="${PI_MEMORY_COMPILER_DIR:-$HOME/github_repos/personal/claude-memor
 SETTINGS="${CLAUDE_SETTINGS:-$HOME/.claude/settings.json}"
 MARKER="claude-memory-compiler"
 MODE="dry-run"
-# Bake the absolute uv path into the hook commands: Claude Code runs hooks via
-# /bin/sh with the launch environment, not an interactive shell, so a bare `uv`
-# breaks whenever uv lives on a shell-rc-only PATH (e.g. a pip --user install).
 UV_BIN="$(command -v uv 2>/dev/null || echo uv)"
 
 usage() {
@@ -56,9 +49,6 @@ esac
 
 command -v jq >/dev/null 2>&1 || { echo "setup-claude-memory-hooks: jq is required" >&2; exit 1; }
 
-# Existing settings (or empty object), merged with the three capture hooks.
-# Any prior hook entry mentioning the compiler is replaced, so re-running is
-# idempotent and updates paths; unrelated hooks and settings are preserved.
 merged_settings() {
   local existing="{}"
   [ -f "$SETTINGS" ] && existing="$(cat "$SETTINGS")"

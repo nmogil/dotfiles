@@ -1,25 +1,10 @@
 #!/usr/bin/env bash
-# setup-ask-sweep.sh — install/check ask-sweep and its systemd
-# user timer (Linux). See docs/ask-sweep.md.
-#
-#   ~/.local/bin/ask-sweep                    copy of scripts/ask-sweep.py
-#   ~/.config/systemd/user/ask-sweep.service  from templates/ask-sweep/
-#   ~/.config/systemd/user/ask-sweep.timer    every 20 minutes
-#
-# --apply needs the local config ($XDG_CONFIG_HOME/ask-sweep/config.json,
-# default ~/.config/..., from config/ask-sweep/config.example.json) and
-# validates it with the script itself; it never writes that file. It runs the
-# sweep once and enables the timer only if that run succeeds. It never
-# disables, stops or edits any other unit.
-#
-# Exit codes: 0 ok; 1 problem (differs, failed); 2 usage; 3 (--check) not installed.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SRC="$ROOT/scripts/ask-sweep.py"
 TPL="$ROOT/templates/ask-sweep"
 BIN="$HOME/.local/bin/ask-sweep"
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
-# The same path the script resolves when the service runs it.
 CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/ask-sweep/config.json"
 SYSTEMCTL="${SYSTEMCTL:-systemctl}"
 
@@ -46,7 +31,6 @@ die() { printf 'ask-sweep: %s\n' "$*" >&2; exit 1; }
 
 [ "$(uname -s)" = Linux ] || { say "ask-sweep: Linux only (systemd user timer); skipped"; exit 0; }
 
-# pairs: source -> destination
 FILES=("$SRC:$BIN" "$TPL/ask-sweep.service:$UNIT_DIR/ask-sweep.service" "$TPL/ask-sweep.timer:$UNIT_DIR/ask-sweep.timer")
 
 differs=0 missing=0

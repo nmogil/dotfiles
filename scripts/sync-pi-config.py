@@ -14,21 +14,13 @@ import sys
 import tempfile
 from pathlib import Path, PurePosixPath
 
-# Shared Pi version helper; never write bytecode into the repo (a dry run of
-# ./dot update must write nothing).
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
 import pi_version  # noqa: E402
 
 SETTINGS = ".pi/agent/settings.json"
 OWNERSHIP = ".local/state/dotfiles/pi-config-files.json"
-# User-approved floating exception; other packages still require exact versions.
 FLOATING_PACKAGES = {"npm:@ogulcancelik/pi-codex-compaction"}
-# Lowest release of a package the baseline may pin, and why. Capture refuses a
-# live pin below it; apply/check refuse a baseline below it. Check already
-# requires each machine's installed version to equal the pin, so this also
-# keeps machines from drifting back. A package the baseline doesn't list is
-# not required. Verify the behavior end to end with ./dot rex status-smoke.
 PACKAGE_MINIMUMS = {
     "@juicesharp/rpiv-ask-user-question": (
         "2.16.0",
@@ -36,8 +28,6 @@ PACKAGE_MINIMUMS = {
         "so Rex shows Pi as waiting for you",
     ),
 }
-# Deliberately exclude auth, MCP, model endpoints, memory destinations, caches,
-# trust, sessions, generated npm state, and every non-personal profile.
 FILES = {
     ".pi/agent/cloak.json",
     ".pi/agent/keybindings.json",
@@ -51,7 +41,6 @@ TREES = (
     ".pi/agent/prompts", ".pi/agent/pi-codex-subagents/agents",
     ".agents/skills/find-skills",
 )
-# Rex owns its generated skill/hook files; install those with rex skill setup.
 PREFERENCES = {
     "theme", "cloak", "defaultProvider", "defaultModel", "defaultThinkingLevel",
     "enabledModels", "packages", "tuiMode", "hideThinkingBlock", "collapseChangelog",
@@ -81,8 +70,6 @@ def object_file(path: Path) -> dict:
 
 def preferences(value: dict, minimums: bool = True) -> dict:
     result = {key: value[key] for key in sorted(PREFERENCES) if key in value}
-    # Only the reviewed compaction package may float. Local/git package sources
-    # and other unpinned packages still require separate review.
     packages = result.get("packages", [])
     if not isinstance(packages, list) or any(
         not isinstance(item, str)
@@ -107,7 +94,6 @@ THINKING_LEVELS = {"off", "minimal", "low", "medium", "high", "xhigh", "max"}
 
 
 def validate_notices(result: dict) -> None:
-    """Only Pi's known notice switches, as booleans: nothing else can ride along in this object."""
     if "notices" not in result:
         return
     value = result["notices"]
@@ -116,7 +102,6 @@ def validate_notices(result: dict) -> None:
 
 
 def validate_model_thinking_levels(result: dict) -> None:
-    """Keys must be exact entries of the reviewed enabledModels list; values thinking levels."""
     if "modelThinkingLevels" not in result:
         return
     value, enabled = result["modelThinkingLevels"], result.get("enabledModels")
@@ -128,12 +113,10 @@ def validate_model_thinking_levels(result: dict) -> None:
 
 
 def require_package_minimum(name: str, version: str) -> None:
-    """Raise ValueError if `name`@`version` is below its PACKAGE_MINIMUMS entry."""
     if name not in PACKAGE_MINIMUMS:
         return
     minimum, reason = PACKAGE_MINIMUMS[name]
     release, _, prerelease = version.partition("-")
-    # A prerelease of the minimum (2.16.0-beta.1) comes before it.
     if pi_version.parse(release) > pi_version.parse(minimum) or (release == minimum and not prerelease):
         return
     raise ValueError(f"package minimum: {name}@{version} is older than {minimum} ({reason}); "
@@ -186,15 +169,6 @@ def checked(data: bytes, name: str) -> bytes:
 
 
 def extension_dependency_drift(home: Path, files: dict[str, bytes]) -> list[str]:
-    """Managed local extensions whose runtime npm dependencies do not resolve.
-
-    The baseline never carries node_modules, so an extension with runtime
-    `dependencies` needs `npm install` on each machine (`packages --apply`).
-    This is a read-only presence probe (an installed package.json in the
-    extension's node_modules or a parent's, up to home), not a module load.
-    npm workspace links are symlinks, so the probe follows them without
-    writing or reading their contents.
-    """
     drift = []
     for name in sorted(files):
         parts = PurePosixPath(name).parts
@@ -207,7 +181,6 @@ def extension_dependency_drift(home: Path, files: dict[str, bytes]) -> list[str]
         if not isinstance(manifest, dict):
             raise ValueError(f"invalid extension manifest: {name}")
         dependencies = manifest.get("dependencies") or {}
-        # npm names never start with ".", which also rules out "."/".." traversal.
         if not isinstance(dependencies, dict) or any(
             not re.fullmatch(r"(?:@[\w-][\w.-]*/)?[\w-][\w.-]*", dependency) for dependency in dependencies
         ):
@@ -246,9 +219,6 @@ def capture(home: Path) -> dict[str, bytes]:
 
 
 def installed_pi() -> tuple[str, str]:
-    """(absolute pi path, version from its package.json). Never launches Pi:
-    its entry point can write even for --version, and previews write nothing.
-    Raises pi_version.NotNpmLayout / MetadataUnavailable."""
     pi_path = shutil.which("pi")
     if pi_path is None:
         raise pi_version.NotNpmLayout("pi is not installed (./dot pi install)")
@@ -256,8 +226,6 @@ def installed_pi() -> tuple[str, str]:
 
 
 def load_bundle(bundle: Path, minimums: bool = True) -> tuple[dict, dict[str, bytes]]:
-    """Verify and read a baseline. `minimums=False` is only for --previous-bundle,
-    a past baseline read to detect local edits, never applied."""
     manifest = object_file(safe_path(bundle, "manifest.json"))
     version = manifest.get("piVersion")
     files = manifest.get("files")
@@ -304,7 +272,7 @@ def prune_empty_parents(home: Path, name: str) -> None:
             parent = (home / name).parent
             while parent != boundary:
                 try:
-                    parent.rmdir()  # Never remove directories containing unmanaged files.
+                    parent.rmdir()
                 except OSError:
                     return
                 parent = parent.parent
@@ -342,13 +310,10 @@ def main() -> int:
         manifest = {"version": 1, "piVersion": version, "files": {
             name: hashlib.sha256(data).hexdigest() for name, data in sorted(files.items())
         }}
-        # Reject symlink destinations before writing anything.
         for name in files:
             safe_path(bundle, "files/" + name)
         safe_path(bundle, "manifest.json")
         if args.apply:
-            # The private bundle is a snapshot. Stale files are not in the new
-            # manifest and therefore can never be applied by this tool.
             for name, data in files.items():
                 write_atomic(bundle / "files" / name, data)
             write_atomic(bundle / "manifest.json", encoded(manifest))
@@ -383,8 +348,6 @@ def main() -> int:
         if name == SETTINGS:
             actual = object_file(target) if target.exists() else {}
             desired = json.loads(data)
-            # Keep only genuinely machine-local/unmanaged keys, not remote-only
-            # portable preferences. An absent source setting means Pi's default.
             combined = {key: value for key, value in actual.items() if key not in PREFERENCES}
             combined.update(desired)
             if {key: actual[key] for key in actual if key in PREFERENCES} == desired:
@@ -393,9 +356,6 @@ def main() -> int:
         elif target.exists() and target.read_bytes() == data:
             continue
         changes[name] = data
-    # The manifest's piVersion is a MINIMUM: Pi floats to the latest release.
-    # Previews (apply/packages without --apply) report an unreadable version;
-    # check and every write refuse it.
     minimum = manifest["piVersion"]
     pi_path = "pi"
     try:
@@ -425,16 +385,10 @@ def main() -> int:
             print(f"{'npm install in' if args.apply else 'would npm install in'} {directory}")
             if args.apply:
                 local = safe_path(home, directory + "/package.json")
-                # Never run npm (and its lifecycle scripts) against a manifest
-                # other than the reviewed baseline one.
                 if not local.is_file() or local.read_bytes() != files[directory + "/package.json"]:
                     raise ValueError(f"run apply --apply before installing {directory} dependencies")
-                # npm may treat a parent package.json (e.g. an ~/.pi workspace)
-                # as the root and update that root's lockfile and node_modules.
                 subprocess.run(["npm", "install", "--no-audit", "--no-fund"],
                                cwd=safe_path(home, directory), check=True)
-        # Explicit refreshes also resolve the floating package again, even if
-        # already installed. Read-only checks never query the npm registry.
         for source in package_sources:
             if source not in package_drift and source not in FLOATING_PACKAGES:
                 continue
@@ -445,21 +399,14 @@ def main() -> int:
                     subprocess.run([pi_path, "install", source, "--no-approve"], cwd=directory,
                                    env=environment, check=True)
         return 0
-    # Local changes: a live file this run would replace or archive that does
-    # not match the previous baseline (or that baseline did not manage), or a
-    # previously managed file that was deleted locally and would be restored.
-    # Either may be uncaptured work, so nothing is written. Checked in this
-    # process, immediately before any write. Files new to the baseline that are
-    # absent here are simply installed.
     protected = []
     if args.protect_local:
-        # The previous baseline may predate a package minimum; it is only compared.
         prior = load_bundle(args.previous_bundle.absolute(), minimums=False)[1] if args.previous_bundle else {}
         for name in sorted(set(changes) | set(removed)):
             target = safe_path(home, name)
             if not target.exists() and not target.is_symlink():
                 if name in prior:
-                    protected.append(name)  # deleted locally; apply would restore it
+                    protected.append(name)
                 continue
             if name in prior:
                 if name == SETTINGS:

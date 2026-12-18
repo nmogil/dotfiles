@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Real doctor entrypoint: accept floating compaction and flag stale pins.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 TMP="$(mktemp -d)"

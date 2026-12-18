@@ -1,7 +1,4 @@
 #!/usr/bin/env bash
-# Focused tests for the local configuration layer (scripts/lib/local-env.sh):
-# portable defaults when absent, and overrides when present. No system state is
-# touched — everything runs in a temp dir. Exit nonzero on any failure.
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -15,7 +12,6 @@ check(){ [ "$2" = "$3" ] && ok "$1" || bad "$1" "$2"; }
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-# --- 1: portable defaults with no local.env -------------------------------
 (
   # shellcheck source=../lib/local-env.sh
   . "$LIB"
@@ -27,7 +23,6 @@ trap 'rm -rf "$TMP"' EXIT
 ) > "$TMP/out1" 2>/dev/null
 check "default buckets when no local.env" "$(cat "$TMP/out1")" "personal ventures external"
 
-# --- 2: DOTFILES_LOCAL_ENV override path is honored ------------------------
 (
   . "$LIB"
   export DOTFILES_LOCAL_ENV="$TMP/custom/local.env"
@@ -35,7 +30,6 @@ check "default buckets when no local.env" "$(cat "$TMP/out1")" "personal venture
 ) > "$TMP/out2" 2>/dev/null
 check "explicit DOTFILES_LOCAL_ENV path" "$(cat "$TMP/out2")" "$TMP/custom/local.env"
 
-# --- 3: XDG-based default path --------------------------------------------
 (
   . "$LIB"
   unset DOTFILES_LOCAL_ENV 2>/dev/null || true
@@ -44,7 +38,6 @@ check "explicit DOTFILES_LOCAL_ENV path" "$(cat "$TMP/out2")" "$TMP/custom/local
 ) > "$TMP/out3" 2>/dev/null
 check "XDG default path" "$(cat "$TMP/out3")" "$TMP/xdg/dotfiles/local.env"
 
-# --- 4: local.env overrides defaults --------------------------------------
 cat > "$TMP/local.env" <<'EOF'
 DOTFILES_REPO_BUCKETS="personal clientx external"
 DOTFILES_GIT_NAME="Test User"
@@ -59,7 +52,6 @@ EOF
 ) > "$TMP/out4" 2>/dev/null
 check "local.env overrides" "$(cat "$TMP/out4")" "personal clientx external|Test User|test@example.com"
 
-# --- 5: dotfiles_is_bucket membership -------------------------------------
 (
   . "$LIB"
   export DOTFILES_LOCAL_ENV="$TMP/does-not-exist.env"
@@ -73,7 +65,6 @@ check "local.env overrides" "$(cat "$TMP/out4")" "personal clientx external|Test
 ) > "$TMP/out5" 2>/dev/null
 check "bucket membership check" "$(cat "$TMP/out5")" "membership-ok"
 
-# --- 6: identity written and parseable via `git config --file` ------------
 GITCFG="$TMP/xdg2/git/local.gitconfig"
 (
   . "$LIB"
@@ -88,7 +79,6 @@ else
   ok "git config --file (skipped: git not present)"; ok "git config --file email (skipped)"
 fi
 
-# --- 7: local.gitconfig is written with owner-only permissions ------------
 if [ -f "$GITCFG" ]; then
   perms="$(stat -c '%a' "$GITCFG" 2>/dev/null || stat -f '%Lp' "$GITCFG" 2>/dev/null)"
   check "local.gitconfig is 0600" "$perms" "600"
@@ -96,11 +86,9 @@ else
   bad "local.gitconfig missing for perms check" "absent"
 fi
 
-# --- 8: CR/LF injection in identity is rejected ---------------------------
 (
   . "$LIB"
   export XDG_CONFIG_HOME="$TMP/xdg3"
-  # Embed a CR + injected config line into the email.
   export DOTFILES_GIT_NAME="Attacker"
   export DOTFILES_GIT_EMAIL="$(printf 'a@b.com\n\tsigningkey = evil')"
   if dotfiles_apply_git_identity; then echo "accepted-bad"; else echo "rejected-rc=$?"; fi
@@ -108,7 +96,6 @@ fi
 check "CR/LF identity rejected" "$(cat "$TMP/out8")" "rejected-rc=2"
 check "no file written on injection" "$( [ -f "$TMP/xdg3/git/local.gitconfig" ] && echo present || echo absent )" "absent"
 
-# --- 9: invalid bucket tokens are dropped ---------------------------------
 (
   . "$LIB"
   export DOTFILES_LOCAL_ENV="$TMP/does-not-exist.env"
@@ -118,7 +105,6 @@ check "no file written on injection" "$( [ -f "$TMP/xdg3/git/local.gitconfig" ] 
 ) > "$TMP/out9" 2>/dev/null
 check "invalid bucket tokens filtered" "$(cat "$TMP/out9")" "personal good_1"
 
-# --- 10: token validator direct checks ------------------------------------
 (
   . "$LIB"
   r=""
@@ -128,7 +114,6 @@ check "invalid bucket tokens filtered" "$(cat "$TMP/out9")" "personal good_1"
 ) > "$TMP/out10" 2>/dev/null
 check "token validator accepts/rejects correctly" "$(cat "$TMP/out10")" "vvvxxxxxx"
 
-# --- 11: load_local_env preserves caller's allexport (set -a) state --------
 (
   . "$LIB"
   export DOTFILES_LOCAL_ENV="$TMP/local.env"   # exists (from test 4)
@@ -147,7 +132,6 @@ check "allexport stays off when caller had it off" "$(cat "$TMP/out11a")" "allex
 ) > "$TMP/out11b" 2>/dev/null
 check "allexport stays on when caller had it on" "$(cat "$TMP/out11b")" "allexport-on"
 
-# --- 12: a failing local.env restores allexport before returning -----------
 printf 'false\n' > "$TMP/failing.env"
 (
   . "$LIB"
@@ -159,7 +143,6 @@ printf 'false\n' > "$TMP/failing.env"
 ) > "$TMP/out12" 2>/dev/null
 check "failed local.env restores shell state" "$(cat "$TMP/out12")" "1|off"
 
-# --- 13: Pi work profile has a portable default ----------------------------
 (
   . "$LIB"
   export DOTFILES_LOCAL_ENV="$TMP/does-not-exist.env"
@@ -169,7 +152,6 @@ check "failed local.env restores shell state" "$(cat "$TMP/out12")" "1|off"
 ) > "$TMP/out13" 2>/dev/null
 check "default Pi work profile slug" "$(cat "$TMP/out13")" "work"
 
-# --- 14: local Pi work profile slug is loaded -------------------------------
 printf '%s\n' 'DOTFILES_PI_WORK_PROFILE_SLUG="clientx"' > "$TMP/pi-profile.env"
 (
   . "$LIB"
@@ -180,7 +162,6 @@ printf '%s\n' 'DOTFILES_PI_WORK_PROFILE_SLUG="clientx"' > "$TMP/pi-profile.env"
 ) > "$TMP/out14" 2>/dev/null
 check "local Pi work profile slug" "$(cat "$TMP/out14")" "clientx"
 
-# --- 15: invalid Pi work profile slug falls back safely ---------------------
 (
   . "$LIB"
   export DOTFILES_LOCAL_ENV="$TMP/does-not-exist.env"
@@ -190,7 +171,6 @@ check "local Pi work profile slug" "$(cat "$TMP/out14")" "clientx"
 ) > "$TMP/out15" 2>/dev/null
 check "invalid Pi work profile slug" "$(cat "$TMP/out15")" "work"
 
-# --- 16: Hermes is disabled by default and only accepts an explicit 1 -------
 (
   . "$LIB"
   export DOTFILES_LOCAL_ENV="$TMP/does-not-exist.env"

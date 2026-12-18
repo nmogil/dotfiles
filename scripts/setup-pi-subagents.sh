@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# setup-pi-subagents.sh — install the reviewed Pi Codex subagent extension from
-# an exact npm version. Safe by default: no flags means dry-run.
 set -euo pipefail
 
 script_dir() {
@@ -207,10 +205,6 @@ remove_legacy_settings_packages() {
   fi
 }
 
-# pi_runtime_matches: Pi is a global npm install at version >= PI_MIN_VERSION,
-# read from its package.json (Pi is not launched for a check). Sets PI_EXEC
-# (the verified absolute path, which --apply runs), PI_RUNTIME_VERSION, and
-# on failure PI_RUNTIME_PROBLEM.
 PI_EXEC="" PI_RUNTIME_VERSION="" PI_RUNTIME_PROBLEM=""
 pi_runtime_matches() {
   local rc=0

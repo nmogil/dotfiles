@@ -1,10 +1,4 @@
 #!/usr/bin/env node
-// templates/leaf/leaf-review-tools.ts: when Leaf's review tools are registered,
-// and that they stay what upstream defines. Loads the template with Node's type
-// stripping against stub Pi modules and a stub `pi`; no Pi runtime or network.
-// When the Pi CLI is installed it also loads the template with Pi's real modules.
-// Optional: LEAF_UPSTREAM_PI_EXTENSION=/path/to/leaf-margin.ts compares the tool
-// definitions with Leaf's own extension.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -27,7 +21,6 @@ const test = async (name, fn) => {
   catch (error) { failed++; console.log(`FAIL ${name}\n       ${String(error.stack || error).split('\n').join('\n       ')}`); }
 };
 
-// Stub packages beside a copy of the template, so its bare imports resolve.
 const stubPackage = (name, source) => {
   const dir = join(work, 'node_modules', name);
   mkdirSync(dir, { recursive: true });
@@ -43,8 +36,6 @@ stubPackage('@earendil-works/pi-coding-agent', 'export const defineTool = (tool)
 copyFileSync(template, join(work, 'leaf-review-tools.ts'));
 const mod = await import(pathToFileURL(join(work, 'leaf-review-tools.ts')).href);
 
-// A stub `pi` for one extension instance. `carried` are tools already in the
-// runtime (from an earlier instance or another extension).
 function fakePi(carried = []) {
   const handlers = {}, registered = [], execs = [];
   const pi = {
@@ -106,10 +97,10 @@ try {
     await first.start('tui', 'new');
     assert.equal(first.registered.length, 2, 'same instance');
     for (const reason of ['new', 'resume', 'reload', 'fork']) {
-      const carried = fakePi(first.registered);  // tools still in the runtime
+      const carried = fakePi(first.registered);
       await carried.start('tui', reason);
       assert.deepEqual(carried.registered, [], `${reason} with the tools still present`);
-      const fresh = fakePi();  // the runtime dropped the old instance's tools
+      const fresh = fakePi();
       await fresh.start('tui', reason);
       assert.equal(fresh.registered.length, 2, `${reason} in a fresh runtime`);
     }
@@ -166,8 +157,6 @@ try {
     assert.match(text, /Copyright \(c\) 2026 Deepanshu Mishra/);
   });
 
-  // With Pi installed: the template loads with Pi's real modules (jiti, as Pi
-  // loads extensions), and optionally its definitions equal upstream's.
   let piPath = '';
   try { piPath = execFileSync('which', ['pi'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(); } catch {}
   if (!piPath) {
@@ -178,7 +167,6 @@ try {
       if (piRoot.endsWith('/dist')) piRoot = dirname(piRoot);
       const { createJiti } = await import(pathToFileURL(join(piRoot, 'node_modules/jiti/lib/jiti.mjs')).href);
       const piRequire = createRequire(join(piRoot, 'package.json'));
-      // The aliases Pi's extension loader uses (dist/core/extensions/loader.js).
       const jiti = createJiti(import.meta.url, { moduleCache: false, alias: {
         '@earendil-works/pi-coding-agent': join(piRoot, 'dist/index.js'),
         '@earendil-works/pi-ai': join(piRoot, 'dist/core/extensions/pi-ai-extension-view.js'),

@@ -33,18 +33,15 @@ def main():
     rex = os.environ.get('REX_BIN') or shutil.which('rex') or str(
         Path.home()/'Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex')
     module = ROOT/'config/rex/rex-image-paste'
-    # Validate immutable upstream source before running its test code.
     subprocess.run(['shasum', '-a', '256', '--check', 'checksums.sha256'], cwd=module, check=True)
     sessions = []
     with tempfile.TemporaryDirectory(prefix='rex-image-paste-e2e-') as directory:
         tmp = Path(directory)
         fixture = tmp/'synthetic.png'
         large = tmp/'large-synthetic.png'
-        png(fixture, 256, 256)  # Several upload chunks; not personal image data.
-        png(large, 2400, 40)   # Exercise the default 2000-pixel resize.
+        png(fixture, 256, 256)
+        png(large, 2400, 40)
         source = (module/'test/e2e.lua').read_text()
-        # Keep upstream intact. Only isolate its module, target session, and
-        # named test pasteboard so it never touches an existing user's pane.
         roots = [line for line in source.splitlines() if line.startswith('local root = ')]
         assert len(roots) == 1, 'Upstream test entry point changed'
         first = roots[0]

@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Read-only inventory and policy checks for local AI-agent capabilities."""
 
 from __future__ import annotations
 
@@ -11,8 +10,6 @@ import sys
 import tomllib
 from pathlib import Path
 
-# Capability names become path components in later cleanup phases. Keep this
-# deliberately narrower than arbitrary config keys: no separators or traversal.
 SAFE_NAME = re.compile(r"^(?!\.{1,2}$)[A-Za-z0-9@._:+-]+$")
 
 
@@ -55,7 +52,6 @@ def toml_object(path: Path) -> dict[str, object]:
 
 
 def hermes_capabilities(path: Path) -> tuple[list[str], list[str]]:
-    """Read only names from the two simple top-level YAML sections we own."""
     try:
         lines = path.read_text().splitlines()
     except OSError:
@@ -94,8 +90,6 @@ def print_names(label: str, names: list[str]) -> None:
 def agent_paths(home: Path) -> dict[str, Path]:
     pi_root = Path(os.environ.get("PI_HOME", home / ".pi"))
     return {
-        # Inventory labels are profile identities, not the caller's active Pi
-        # process. Keep personal stable even when PI_CODING_AGENT_DIR is work.
         "pi": pi_root / "agent",
         "claude": Path(os.environ.get("CLAUDE_CONFIG_DIR", home / ".claude")),
         "codex": Path(os.environ.get("CODEX_HOME", home / ".codex")),
@@ -122,8 +116,6 @@ def load_policy(policy_dir: Path, name: str) -> dict[str, object]:
     path = policy_dir / name
     policy = json_object(path)
     if not policy:
-        # skills.json / plugins.json are personal manifests and are not tracked
-        # in the public repo; point DOTFILES_AGENT_POLICY_DIR at your copy.
         raise ValueError(
             f"missing or invalid policy: {name} (looked in {policy_dir}; "
             "set DOTFILES_AGENT_POLICY_DIR to the directory holding your manifests)"

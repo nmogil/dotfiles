@@ -1,25 +1,10 @@
 #!/usr/bin/env bash
-# setup-rex-status-board.sh — install/check rex-status-board and its systemd
-# user timer (Linux). See docs/rex-status-board.md.
-#
-#   ~/.local/bin/rex-status-board                    copy of scripts/rex-status-board.py
-#   ~/.config/systemd/user/rex-status-board.service  from templates/rex-status-board/
-#   ~/.config/systemd/user/rex-status-board.timer    every 15 minutes
-#
-# --apply needs the local config ($XDG_CONFIG_HOME/rex-status-board/config.json,
-# default ~/.config/..., from config/rex-status-board/config.example.json) and
-# validates it with the script itself; it never writes that file. It runs the
-# board once and enables the timer only if that run succeeds. It never
-# disables, stops or edits any other unit.
-#
-# Exit codes: 0 ok; 1 problem (differs, failed); 2 usage; 3 (--check) not installed.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SRC="$ROOT/scripts/rex-status-board.py"
 TPL="$ROOT/templates/rex-status-board"
 BIN="$HOME/.local/bin/rex-status-board"
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
-# The same path the script resolves when the service runs it.
 CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/rex-status-board/config.json"
 SYSTEMCTL="${SYSTEMCTL:-systemctl}"
 
@@ -46,7 +31,6 @@ die() { printf 'rex-status-board: %s\n' "$*" >&2; exit 1; }
 
 [ "$(uname -s)" = Linux ] || { say "rex-status-board: Linux only (systemd user timer); skipped"; exit 0; }
 
-# pairs: source -> destination
 FILES=("$SRC:$BIN" "$TPL/rex-status-board.service:$UNIT_DIR/rex-status-board.service" "$TPL/rex-status-board.timer:$UNIT_DIR/rex-status-board.timer")
 
 differs=0 missing=0

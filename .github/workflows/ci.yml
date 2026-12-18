@@ -1,7 +1,4 @@
 name: CI
-# Syntax checks and every runnable test suite on Linux and macOS. Tests that
-# need things CI cannot have (the private companion repo, an installed Pi, a
-# live Rex, Linux /proc on macOS) print a SKIP reason instead of failing.
 on:
   pull_request:
   push:
@@ -21,14 +18,12 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
-      # Actions are pinned to full commit SHAs (Node 24 runtime releases).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '22'
-      # agents tests need tomllib (3.11+); Hermes config tests need PyYAML.
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
@@ -61,9 +56,6 @@ jobs:
           done
           exit "$failed"
 
-      # rex-safe-upgrade's integration tests run only in an isolated sandbox: a
-      # throwaway container with no rex, no Rex runtime dir and no user systemd
-      # bus. REQUIRE turns a skip into a failure, so CI always runs them.
       - name: rex-safe-upgrade integration tests (isolated container)
         if: runner.os == 'Linux'
         run: |
@@ -87,10 +79,6 @@ jobs:
           ./dot help >/dev/null
           ./dot update --help >/dev/null
 
-  # macOS ships bash 3.2 as /bin/bash; PATH bash on the runner is newer. These
-  # re-runs under bash 3.2 take about 3 minutes (mostly update.test.sh), so
-  # they get their own macOS job, run in parallel with the main one, instead
-  # of pushing that job toward its 10-minute limit. Same tests, same checks.
   bash32:
     name: test (macos-latest, /bin/bash 3.2)
     runs-on: macos-latest

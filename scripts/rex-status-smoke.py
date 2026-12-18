@@ -35,7 +35,6 @@ PROMPT = (
     "Call the ask_user_question tool exactly once with one question: header 'Color', "
     f"question '{QUESTION}', options Red and Blue. Do nothing else."
 )
-# The questionnaire renders numbered options; the prompt Pi echoes never does.
 QUESTIONNAIRE_ON_SCREEN = re.compile(r"\b1\. Red\b[\s\S]*\b2\. Blue\b")
 RPIV = "@juicesharp/rpiv-ask-user-question"
 REX_CALL_TIMEOUT = 30
@@ -68,7 +67,6 @@ def records(block: str) -> list[dict]:
 
 
 def from_pi(found: list[dict]) -> list[dict]:
-    """Records Pi reported: Rex resolves `app` (inherited from the root) as effective_app."""
     return [r for r in found if (r.get("effective_app") or r.get("app")) == "pi"]
 
 
@@ -82,7 +80,6 @@ def blocked_question(found: list[dict]) -> dict | None:
 
 
 def settled(found: list[dict], pid: object) -> bool:
-    """One snapshot: no blocked record from Pi, and Pi's root record (same process) is done or idle."""
     if any(r.get("state") == "blocked" for r in from_pi(found)):
         return False
     root = next((r for r in from_pi(found) if not r.get("id")), None)
@@ -155,8 +152,6 @@ def main() -> int:
         try:
             result = run_checks(pane, args)
         finally:
-            # An interrupt between Rex creating the pane and returning its id
-            # can't be cleaned up here; the pane's cwd names this smoke.
             try:
                 rex("block", "close", pane)
             except CannotRun as error:
@@ -180,15 +175,11 @@ def run_checks(pane: str, args) -> int:
             print(f"FAIL: Pi never showed the question within {args.timeout:.0f}s "
                   f"({summary(records(pane))}). Last screen:\n{tail}")
         return 1
-    # Pi's built-in select/input dialogs also report blocked/question: only
-    # the questionnaire on screen, from a known Pi process, proves this one.
     pid = owner(hit)
     if pid is None:
         print(f"FAIL: the blocked record has no owner process ({summary([hit])})")
         return 1
     def questionnaire_blocked():
-        # Same poll: the questionnaire is on screen AND the same Pi still
-        # reports blocked/question, so an earlier, unrelated dialog can't pass.
         if not QUESTIONNAIRE_ON_SCREEN.search(rex("capture", "-b", pane, "--trim", check=False)):
             return None
         current = blocked_question(records(pane))

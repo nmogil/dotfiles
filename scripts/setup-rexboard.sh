@@ -1,21 +1,4 @@
 #!/usr/bin/env bash
-# setup-rexboard.sh — install/check rexboard, the attention board for agent
-# panes across Rex hosts (https://github.com/vanducng/rexboard, MIT).
-# See docs/rexboard.md.
-#
-#   macOS (Apple Silicon): Homebrew owns it (Brewfile: vanducng/tap/rexboard).
-#          --apply only installs it when missing; it never upgrades,
-#          reinstalls, or removes it.
-#   Linux (x86_64): the release pinned in config/rexboard/release.pins, with
-#          the archive and the binary checksum-verified, installed to
-#          ~/.local/bin/rexboard.
-#
-# Checks are read-only: they never run rexboard and only ask Homebrew for
-# `brew --cellar`. Nothing here starts, stops, or restarts `rexboard serve`, or
-# runs `rexboard hooks install`.
-#
-# Exit codes: 0 ok; 1 problem (differs, failed, refused); 2 usage;
-# 3 (--check only) rexboard is not installed.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PINS="$ROOT/config/rexboard/release.pins"
@@ -42,7 +25,6 @@ esac
 say() { printf '%s\n' "$*"; }
 die() { printf 'rexboard: %s\n' "$*" >&2; exit 1; }
 
-# Temporary paths, removed on every exit.
 WORK="" STAGE=""
 cleanup() {
   if [ -n "$STAGE" ]; then rm -f -- "$STAGE"; fi
@@ -50,7 +32,6 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# pin <KEY>: the value of KEY=value in release.pins. Read as data, never sourced.
 pin() {
   local value
   [ -f "$PINS" ] || die "missing $PINS"
@@ -63,7 +44,6 @@ sha256_of() {
   if command -v sha256sum >/dev/null 2>&1; then sha256sum -- "$1"; else shasum -a 256 -- "$1"; fi | cut -d' ' -f1
 }
 
-# resolve <path>: the physical path, following symlinks (no readlink -f on macOS).
 resolve() {
   local p="$1" link dir
   while [ -L "$p" ]; do
@@ -74,7 +54,6 @@ resolve() {
   printf '%s/%s' "$dir" "$(basename "$p")"
 }
 
-# ------------------------------------------------------------------- macOS
 mac() {
   local formula cellar="" kegs="" keg real_kegs onpath resolved
   [ "$FORCE" = 0 ] || { usage >&2; exit 2; }
@@ -82,7 +61,6 @@ mac() {
   case "$formula" in */*/rexboard) ;; *) die "unexpected REXBOARD_BREW_FORMULA in $PINS" ;; esac
   [ "$(uname -m)" = arm64 ] || die "no macOS rexboard build for $(uname -m) (upstream ships Apple Silicon only)"
 
-  # `brew --cellar` is a plain path query; `brew list` can initialize Homebrew's Ruby.
   if command -v brew >/dev/null 2>&1; then
     cellar="$(brew --cellar)" || { say "rexboard: brew --cellar failed; can't tell what Homebrew installed" >&2; return 1; }
     for keg in "$cellar"/rexboard/*/bin/rexboard; do
@@ -125,9 +103,6 @@ mac() {
   say "installed rexboard with Homebrew. Run rexboard; its first run starts rexboard serve."
 }
 
-# ------------------------------------------------------------------- Linux
-# dst_state: sets STATE to missing|match|noexec|differs and DST_SHA; dies on a
-# symlink or a non-regular file. Never runs the file.
 dst_state() {
   DST_SHA=""
   if [ -L "$DST" ]; then
@@ -194,7 +169,6 @@ linux() {
   esac
   decided="$STATE" before="$DST_SHA"
 
-  # Download and verify everything before touching the destination.
   WORK="$(mktemp -d)" || die "couldn't make a temporary directory"
   curl -fsSL --proto '=https,file' --retry 2 -o "$WORK/$archive" "$url/$archive" || die "could not download $url/$archive"
   got="$(sha256_of "$WORK/$archive")"
@@ -206,7 +180,6 @@ linux() {
   got="$(sha256_of "$WORK/x/$member")"
   [ "$got" = "$BINARY_SHA" ] || die "binary checksum mismatch for $member (got $got); nothing installed"
 
-  # The destination must still be what we decided on before the download.
   dst_state
   if [ "$STATE" != "$decided" ] || [ "$DST_SHA" != "$before" ]; then
     die "$DST changed while the release downloaded; nothing installed. Rerun to review it."
@@ -225,13 +198,11 @@ linux() {
   [ "$(sha256_of "$STAGE")" = "$BINARY_SHA" ] || die "the staged binary doesn't match the pin; nothing installed"
 
   if [ "$decided" = missing ]; then
-    # link(2) fails if anything exists at DST, so nothing is ever overwritten.
     link "$STAGE" "$DST" 2>/dev/null || die "$DST appeared while installing; it was not overwritten"
     rm -f -- "$STAGE"
   else
     dst_state
     [ "$STATE" = differs ] && [ "$DST_SHA" = "$before" ] || die "$DST changed while installing; nothing replaced"
-    # rename(2) replaces exactly DST: it never writes into a directory or through a link.
     perl -e 'rename($ARGV[0], $ARGV[1]) or die "$!\n"' "$STAGE" "$DST" || die "couldn't replace $DST"
   fi
   STAGE=""
