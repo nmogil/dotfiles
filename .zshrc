@@ -7,6 +7,21 @@ fi
 
 # If you come from bash you might have to change your $PATH.
 export PATH=$HOME/bin:$HOME/.local/bin:/usr/local/bin:$PATH
+for _brew_dir in \
+  /opt/homebrew/bin \
+  /opt/homebrew/sbin \
+  /opt/homebrew/opt/postgresql@17/bin \
+  /opt/homebrew/opt/postgresql@16/bin \
+  /opt/homebrew/opt/libpq/bin \
+  /usr/local/opt/postgresql@17/bin \
+  /usr/local/opt/postgresql@16/bin \
+  /usr/local/opt/libpq/bin; do
+  [[ -d "$_brew_dir" ]] && case ":$PATH:" in
+    *":$_brew_dir:"*) ;;
+    *) export PATH="$_brew_dir:$PATH" ;;
+  esac
+done
+unset _brew_dir
 
 # Path to your Oh My Zsh installation.
 export ZSH="$HOME/.oh-my-zsh"

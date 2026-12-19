@@ -14,6 +14,7 @@ brew "gh"
 brew "ghostscript"
 brew "git"
 brew "hunk"             # Review-first terminal diff viewer (macOS: brew; Linux installs npm `hunkdiff` instead)
+brew "libpq"            # PostgreSQL client tools (psql, pgbench) without a full server daemon
 brew "librsvg"
 brew "mactop"
 brew "node"
