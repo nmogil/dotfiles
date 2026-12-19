@@ -32,6 +32,7 @@ and dispatches to them.
 | Obsidian sync | `setup-obsidian-sync.sh` |
 | VPS memory/systemd guardrails | `server/` |
 | Health checks | `scripts/doctor.sh` |
+| Auth & transient-timer readiness (`./dot auth-check`) | `scripts/auth-health.py` (read-only Pi/MCP OAuth expiry, optional `gh`/`vercel` CLI auth, Linux transient systemd timers; also called by `scripts/doctor.sh`) |
 | One-command machine update (`./dot update`) | `scripts/update.sh` (fetch the tracked branch only, fast-forward to that commit, `pi update --self` (global npm installs only), then re-verify checkouts + freshness, hash baseline/overlay files against the verified commit, then a guarded Pi apply (`--protect-local`) + Mac Rex config, cheap checks) |
 | Pi CLI minimum version | `PI_MIN_VERSION` in `scripts/lib/pi-cli.sh` (bash compare); `scripts/lib/pi_version.py` (Python, also the global-npm/package.json reader). Pi floats to latest; gates are "installed >= minimum", never exact; versions come from package.json — read-only paths never launch Pi |
 | CI (Ubuntu + macOS) | `.github/workflows/ci.yml` |
@@ -114,8 +115,10 @@ bash scripts/tests/leaf.test.sh            # Leaf installer: pins, checksums, Li
 bash scripts/tests/leaf-pi.test.sh         # ./dot leaf pi: extension + skills, upstream removal, links, backups
 node scripts/tests/leaf-pi-extension.test.mjs    # Leaf Pi tools register only in TUI inside Rex/tmux/Herdr
 node scripts/tests/rex-pane-session.test.mjs     # Pi pane recorder
+python3 scripts/tests/auth-health.test.py        # Pi/MCP OAuth, CLI auth, Linux transient timers (temp dirs + stubs)
 python3 scripts/tests/rex-status-smoke.test.py   # Rex status live check (fake rex)
 ./dot doctor                              # read-only health check
+./dot auth-check                          # read-only auth & transient-timer check (--strict, --json)
 ./dot pi doctor                           # Pi scaffold checks (read-only)
 ./dot packages check                      # installed vs declared packages
 ./dot update --dry-run                    # read-only: no fetch, previews; no repo writes (some checks use a private temp dir)

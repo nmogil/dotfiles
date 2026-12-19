@@ -41,7 +41,7 @@ for f in "${required[@]}"; do
   if [ -e "$ROOT/$f" ]; then PASS "config present: $f"; else FAIL "missing required file: $f"; fi
 done
 
-for s in dot setup.sh setup-linux.sh clone-repos.sh harden-vps.sh setup-obsidian-sync.sh scripts/doctor.sh scripts/setup-herdr-config.sh scripts/setup-hermes-config.sh scripts/setup-pi-agent.sh scripts/setup-pi-profiles.sh scripts/setup-pi-subagents.sh scripts/setup-rex-safe-upgrade.sh scripts/setup-rexboard.sh scripts/setup-leaf.sh scripts/setup-leaf-pi.sh scripts/tests/agent-configs.test.sh scripts/tests/local-env.test.sh scripts/tests/pi-git-interceptor.test.sh scripts/tests/pi-profiles.test.sh scripts/tests/pi-scaffold.test.sh scripts/tests/pi-subagents.test.sh; do
+for s in dot setup.sh setup-linux.sh clone-repos.sh harden-vps.sh setup-obsidian-sync.sh scripts/doctor.sh scripts/auth-health.py scripts/setup-herdr-config.sh scripts/setup-hermes-config.sh scripts/setup-pi-agent.sh scripts/setup-pi-profiles.sh scripts/setup-pi-subagents.sh scripts/setup-rex-safe-upgrade.sh scripts/setup-rexboard.sh scripts/setup-leaf.sh scripts/setup-leaf-pi.sh scripts/tests/agent-configs.test.sh scripts/tests/local-env.test.sh scripts/tests/pi-git-interceptor.test.sh scripts/tests/pi-profiles.test.sh scripts/tests/pi-scaffold.test.sh scripts/tests/pi-subagents.test.sh; do
   [ -e "$ROOT/$s" ] || continue
   if [ -x "$ROOT/$s" ]; then PASS "executable: $s"; else WARN "not executable: $s (chmod +x $s)"; fi
 done
@@ -154,37 +154,14 @@ if [ "$(uname -s)" = Darwin ]; then
     WARN "pgbench/pg_ctl missing on macOS (run: brew install libpq)"
   fi
 fi
-pi_auth_file="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/auth.json"
-if [ -f "$pi_auth_file" ] && have python3; then
-  pi_auth_out="$(python3 - "$pi_auth_file" <<'PY' 2>/dev/null || true
-import json, sys, time
-try:
-    data = json.load(open(sys.argv[1]))
-except Exception:
-    sys.exit(0)
-now = time.time()
-expired = []
-for provider, entry in sorted(data.items()):
-    if not isinstance(entry, dict):
-        continue
-    for key in ("expires", "expiresAt"):
-        val = entry.get(key)
-        if isinstance(val, (int, float)):
-            ts = val / 1000.0 if val > 1e12 else val
-            if ts < now:
-                hours = round((now - ts) / 3600.0, 1)
-                expired.append(f"{provider} ({hours}h ago)")
-            break
-if expired:
-    print("EXPIRED:" + ", ".join(expired))
-else:
-    print("OK")
-PY
-)"
-  case "$pi_auth_out" in
-    OK) PASS "Pi OAuth entries in auth.json are unexpired" ;;
-    EXPIRED:*) WARN "Pi OAuth expired: ${pi_auth_out#EXPIRED:} (re-auth or rely on model-fallback)" ;;
-  esac
+if have python3 && [ -f "$ROOT/scripts/auth-health.py" ]; then
+  auth_health_out="$(python3 "$ROOT/scripts/auth-health.py" 2>/dev/null || true)"
+  while IFS= read -r line; do
+    case "$line" in
+      "PASS  "*) PASS "${line#PASS  }" ;;
+      "WARN  "*) WARN "${line#WARN  }" ;;
+    esac
+  done <<< "$auth_health_out"
 fi
 
 echo
