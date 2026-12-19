@@ -34,7 +34,7 @@ Usage: ./dot <command> [args]
   help                 Show this help
   doctor               Read-only environment health check
   auth-check [flags]   Read-only check of Pi/MCP OAuth expiry, CLI auth, and
-                       Linux transient timers (--strict, --json)
+                       Linux transient timers (--strict, --json, --offline)
   update [--dry-run]   Fast-forward public+private repos, update the Pi CLI to
                        the latest, apply Pi baseline + packages, apply Mac Rex
                        config, run checks (one line/step; --dry-run is

@@ -155,13 +155,19 @@ if [ "$(uname -s)" = Darwin ]; then
   fi
 fi
 if have python3 && [ -f "$ROOT/scripts/auth-health.py" ]; then
-  auth_health_out="$(python3 "$ROOT/scripts/auth-health.py" 2>/dev/null || true)"
-  while IFS= read -r line; do
-    case "$line" in
-      "PASS  "*) PASS "${line#PASS  }" ;;
-      "WARN  "*) WARN "${line#WARN  }" ;;
-    esac
-  done <<< "$auth_health_out"
+  auth_health_rc=0
+  auth_health_out="$(python3 "$ROOT/scripts/auth-health.py" --offline 2>&1)" || auth_health_rc=$?
+  if [ "$auth_health_rc" -ne 0 ]; then
+    WARN "auth-health check failed (exit $auth_health_rc): $(printf '%s' "$auth_health_out" | head -n 1)"
+  else
+    while IFS= read -r line; do
+      case "$line" in
+        "PASS  "*) PASS "${line#PASS  }" ;;
+        "WARN  "*) WARN "${line#WARN  }" ;;
+        "INFO  "*) printf 'INFO  %s\n' "${line#INFO  }" ;;
+      esac
+    done <<< "$auth_health_out"
+  fi
 fi
 
 echo

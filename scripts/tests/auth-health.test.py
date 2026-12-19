@@ -212,9 +212,9 @@ class AuthHealthUnitTests(unittest.TestCase):
             },
         }
         rendered = "\n".join(AUTH_HEALTH.format_report_lines(report))
-        self.assertIn("MCP OAuth mcp__demo: expired 3.0h ago, no refresh token", rendered)
-        self.assertIn("MCP OAuth mcp__widgets: expired 1.0h ago, refreshable", rendered)
-        self.assertIn("MCP OAuth mcp__analytics: unauthenticated (has_tokens=false)", rendered)
+        self.assertIn("WARN  MCP OAuth mcp__demo: expired 3.0h ago, no refresh token", rendered)
+        self.assertIn("INFO  MCP OAuth mcp__widgets: expired 1.0h ago, refreshable", rendered)
+        self.assertIn("WARN  MCP OAuth mcp__analytics: unauthenticated (has_tokens=false)", rendered)
 
         combined = rendered + "\n" + json.dumps(result)
         for secret in secrets:
@@ -360,6 +360,208 @@ class AuthHealthUnitTests(unittest.TestCase):
         self.assertEqual(payload["checks"]["pi_auth"]["status"], "ok")
         self.assertEqual(payload["checks"]["cli"]["gh"], {"status": "authenticated", "account": "octocat"})
         self.assertEqual(payload["checks"]["cli"]["vercel"], {"status": "authenticated", "account": "demo-user"})
+
+    def test_non_utf8_auth_files_warn_without_crashing(self) -> None:
+        (self.agent_dir / "auth.json").write_bytes(b"\xff\xfe\x00\x80invalid")
+        (self.agent_dir / "mcp-auth.json").write_bytes(b"\xc3\x28\xffinvalid")
+
+        default_run = self.run_cli("--json")
+        self.assertEqual(default_run.returncode, 0, default_run.stdout + default_run.stderr)
+        payload = json.loads(default_run.stdout)
+        self.assertEqual(payload["checks"]["pi_auth"]["status"], "error")
+        self.assertEqual(payload["checks"]["mcp_auth"]["status"], "error")
+        self.assertFalse(payload["strict_ok"])
+
+        text_run = self.run_cli()
+        self.assertEqual(text_run.returncode, 0)
+        self.assertIn("WARN  Pi OAuth: could not read or parse auth.json", text_run.stdout)
+        self.assertIn("WARN  MCP OAuth: could not read or parse mcp-auth.json", text_run.stdout)
+
+        strict_run = self.run_cli("--strict")
+        self.assertEqual(strict_run.returncode, 1)
+
+    def test_non_finite_timestamps_rejected_and_json_stays_strict(self) -> None:
+        (self.agent_dir / "auth.json").write_text(
+            json.dumps(
+                {
+                    "provider-nan": {"expires": "nan"},
+                    "provider-inf": {"expiresAt": "inf"},
+                    "provider-neg-inf": {"expires_at": "-Infinity"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        (self.agent_dir / "mcp-auth.json").write_text(
+            json.dumps(
+                {
+                    "mcp__demo|https://mcp.example.com": {
+                        "tokens": {"access_token": "tok"},
+                        "tokensExpireAt": "NaN",
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        self.assertIsNone(AUTH_HEALTH.parse_timestamp(float("nan")))
+        self.assertIsNone(AUTH_HEALTH.parse_timestamp(float("inf")))
+        self.assertIsNone(AUTH_HEALTH.parse_timestamp("nan"))
+        self.assertIsNone(AUTH_HEALTH.parse_timestamp("inf"))
+
+        result = self.run_cli("--strict", "--json")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["checks"]["pi_auth"]["entries"], [])
+        self.assertEqual(payload["checks"]["mcp_auth"]["entries"][0]["status"], "valid")
+        self.assertNotIn("NaN", result.stdout)
+        self.assertNotIn("Infinity", result.stdout)
+
+    def test_iso8601_timestamps_parsed_for_pi_and_mcp(self) -> None:
+        now = 1_750_000_000.0
+        (self.agent_dir / "auth.json").write_text(
+            json.dumps(
+                {
+                    "provider-iso-expired": {"expiresAt": "2025-06-15T15:00:00Z"},
+                    "provider-iso-valid": {"expires": "2025-06-15T20:00:00+00:00"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        (self.agent_dir / "mcp-auth.json").write_text(
+            json.dumps(
+                {
+                    "mcp__iso|https://iso.example.com": {
+                        "tokens": {
+                            "access_token": "tok",
+                            "expires_at": "2025-06-15T15:00:00Z",
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        pi_res = AUTH_HEALTH.check_pi_auth(self.agent_dir / "auth.json", now=now)
+        by_provider = {entry["provider"]: entry for entry in pi_res["entries"]}
+        self.assertEqual(by_provider["provider-iso-expired"]["status"], "expired")
+        self.assertEqual(by_provider["provider-iso-valid"]["status"], "valid")
+
+        mcp_res = AUTH_HEALTH.check_mcp_auth(self.agent_dir / "mcp-auth.json", now=now)
+        self.assertEqual(mcp_res["entries"][0]["status"], "expired_no_refresh")
+
+    def test_strict_allows_expired_refreshable_but_fails_expired_no_refresh(self) -> None:
+        now = time.time()
+        (self.agent_dir / "mcp-auth.json").write_text(
+            json.dumps(
+                {
+                    "mcp__refreshable|https://refresh.example.com": {
+                        "tokens": {
+                            "access_token": "tok",
+                            "refresh_token": "ref",
+                        },
+                        "tokensExpireAt": int((now - 3600) * 1000),
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        strict_refreshable = self.run_cli("--strict", "--json")
+        self.assertEqual(strict_refreshable.returncode, 0, strict_refreshable.stdout + strict_refreshable.stderr)
+        payload = json.loads(strict_refreshable.stdout)
+        self.assertTrue(payload["strict_ok"])
+        self.assertEqual(payload["checks"]["mcp_auth"]["entries"][0]["status"], "expired_refreshable")
+
+        text_refreshable = self.run_cli()
+        self.assertIn("INFO  MCP OAuth mcp__refreshable: expired", text_refreshable.stdout)
+        self.assertIn("refreshable", text_refreshable.stdout)
+
+        (self.agent_dir / "mcp-auth.json").write_text(
+            json.dumps(
+                {
+                    "mcp__refreshable|https://refresh.example.com": {
+                        "tokens": {
+                            "access_token": "tok",
+                            "refresh_token": "ref",
+                        },
+                        "tokensExpireAt": int((now - 3600) * 1000),
+                    },
+                    "mcp__stale|https://stale.example.com": {
+                        "tokens": {"access_token": "tok"},
+                        "tokensExpireAt": int((now - 7200) * 1000),
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        strict_no_refresh = self.run_cli("--strict")
+        self.assertEqual(strict_no_refresh.returncode, 1, strict_no_refresh.stdout + strict_no_refresh.stderr)
+        self.assertIn("WARN  MCP OAuth mcp__stale: expired", strict_no_refresh.stdout)
+        self.assertIn("no refresh token", strict_no_refresh.stdout)
+
+    def test_offline_flag_skips_cli_checks(self) -> None:
+        make_executable(self.bin_dir / "gh", "#!/bin/sh\nexit 1\n")
+        make_executable(
+            self.bin_dir / "vercel",
+            f"#!/bin/sh\nexec \"{sys.executable}\" -c \"import time; time.sleep(5)\"\n",
+        )
+
+        result = self.run_cli("--offline", "--strict", "--json")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        payload = json.loads(result.stdout)
+        self.assertTrue(payload["strict_ok"])
+        self.assertEqual(payload["checks"]["cli"]["gh"]["status"], "skipped")
+        self.assertEqual(payload["checks"]["cli"]["vercel"]["status"], "skipped")
+
+        text_run = self.run_cli("--offline")
+        self.assertEqual(text_run.returncode, 0)
+        self.assertIn("SKIP  gh CLI: skipped (--offline)", text_run.stdout)
+        self.assertIn("SKIP  vercel CLI: skipped (--offline)", text_run.stdout)
+
+    def test_secret_looking_accounts_are_redacted(self) -> None:
+        make_executable(
+            self.bin_dir / "gh",
+            "#!/bin/sh\n"
+            "printf '%s\\n' 'Logged in to github.com account gho_1234567890abcdef'\n"
+            "exit 0\n",
+        )
+        make_executable(
+            self.bin_dir / "vercel",
+            "#!/bin/sh\n"
+            "printf '%s\\n' 'vcp_secret_token_98765'\n"
+            "exit 0\n",
+        )
+
+        result = self.run_cli("--json")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["checks"]["cli"]["gh"], {"status": "authenticated", "account": None})
+        self.assertEqual(payload["checks"]["cli"]["vercel"], {"status": "authenticated", "account": None})
+        self.assertNotIn("gho_1234567890abcdef", result.stdout)
+        self.assertNotIn("vcp_secret_token_98765", result.stdout)
+
+        for secret_candidate in ("gho_abc", "ghp_abc", "sk-ant-123", "vcp_xyz", "xoxb-123", "Bearer_tok"):
+            self.assertIsNone(AUTH_HEALTH.sanitize_account_handle(secret_candidate))
+
+    def test_default_transient_dirs_include_system_and_user_paths(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            dirs = AUTH_HEALTH.default_transient_dirs(uid=1000)
+        self.assertEqual(
+            dirs,
+            [Path("/run/systemd/transient"), Path("/run/user/1000/systemd/transient")],
+        )
+
+        sys_dir = self.root / "sys-transient"
+        user_dir = self.root / "user-transient"
+        sys_dir.mkdir()
+        user_dir.mkdir()
+        (sys_dir / "system-job.timer").write_text("[Timer]\n", encoding="utf-8")
+        (user_dir / "user-job.timer").write_text("[Timer]\n", encoding="utf-8")
+
+        combined = AUTH_HEALTH.check_transient_timers([sys_dir, user_dir], platform="linux")
+        self.assertEqual(combined["status"], "warn")
+        self.assertEqual(combined["timers"], ["system-job.timer", "user-job.timer"])
 
 
 if __name__ == "__main__":

@@ -118,7 +118,7 @@ node scripts/tests/rex-pane-session.test.mjs     # Pi pane recorder
 python3 scripts/tests/auth-health.test.py        # Pi/MCP OAuth, CLI auth, Linux transient timers (temp dirs + stubs)
 python3 scripts/tests/rex-status-smoke.test.py   # Rex status live check (fake rex)
 ./dot doctor                              # read-only health check
-./dot auth-check                          # read-only auth & transient-timer check (--strict, --json)
+./dot auth-check                          # read-only auth & transient-timer check (--strict, --json, --offline)
 ./dot pi doctor                           # Pi scaffold checks (read-only)
 ./dot packages check                      # installed vs declared packages
 ./dot update --dry-run                    # read-only: no fetch, previews; no repo writes (some checks use a private temp dir)

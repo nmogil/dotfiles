@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -20,7 +22,7 @@ EXPIRY_KEYS = ("tokensExpireAt", "expiresAt", "expires_at", "expires")
 PI_EXPIRY_KEYS = ("expires", "expiresAt", "expires_at")
 GH_ACCOUNT_RE = re.compile(r"Logged in to [^\s]+ account ([A-Za-z0-9_.-]+)")
 SAFE_HANDLE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
-SECRET_LIKE_PREFIXES = ("gho_", "ghp_", "ghu_", "ghs_", "ghr_", "sk-", "vcp_", "xox", "Bearer ")
+SECRET_LIKE_PREFIXES = ("gho_", "ghp_", "ghu_", "ghs_", "ghr_", "sk-", "vcp_", "xox", "bearer")
 
 
 def default_agent_dir() -> Path:
@@ -30,22 +32,31 @@ def default_agent_dir() -> Path:
     return Path.home() / ".pi" / "agent"
 
 
-def default_transient_dir() -> Path:
+def default_transient_dirs(*, uid: int | None = None) -> list[Path]:
     configured = os.environ.get("DOTFILES_TRANSIENT_UNIT_DIR")
     if configured:
-        return Path(configured)
-    return Path(DEFAULT_TRANSIENT_DIR)
+        return [Path(configured)]
+    dirs = [Path(DEFAULT_TRANSIENT_DIR)]
+    current_uid = os.getuid() if uid is None and hasattr(os, "getuid") else uid
+    if current_uid is not None:
+        dirs.append(Path(f"/run/user/{current_uid}/systemd/transient"))
+    return dirs
 
 
 def parse_timestamp(value: Any) -> float | None:
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        return value / 1000.0 if value > 1e12 else float(value)
+        numeric = float(value)
+        if not math.isfinite(numeric):
+            return None
+        return numeric / 1000.0 if numeric > 1e12 else numeric
     if isinstance(value, str) and value.strip():
         text = value.strip()
         try:
             numeric = float(text)
+            if not math.isfinite(numeric):
+                return None
             return numeric / 1000.0 if numeric > 1e12 else numeric
         except ValueError:
             pass
@@ -54,7 +65,8 @@ def parse_timestamp(value: Any) -> float | None:
             parsed = datetime.fromisoformat(normalized)
             if parsed.tzinfo is None:
                 parsed = parsed.replace(tzinfo=timezone.utc)
-            return parsed.timestamp()
+            ts = parsed.timestamp()
+            return ts if math.isfinite(ts) else None
         except ValueError:
             return None
     return None
@@ -81,17 +93,18 @@ def sanitize_account_handle(raw: str | None) -> str | None:
     candidate = raw.strip()
     if not SAFE_HANDLE_RE.match(candidate):
         return None
-    if any(candidate.startswith(prefix) for prefix in SECRET_LIKE_PREFIXES):
+    lowered = candidate.lower()
+    if any(lowered.startswith(prefix) for prefix in SECRET_LIKE_PREFIXES):
         return None
     return candidate
 
 
 def check_pi_auth(auth_path: Path, *, now: float | None = None) -> dict[str, Any]:
-    if not auth_path.exists():
-        return {"status": "absent", "entries": []}
     try:
+        if not auth_path.exists():
+            return {"status": "absent", "entries": []}
         data = json.loads(auth_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError, UnicodeDecodeError):
         return {"status": "error", "error": "unreadable_or_invalid_json", "entries": []}
     if not isinstance(data, dict):
         return {"status": "error", "error": "unexpected_format", "entries": []}
@@ -159,11 +172,11 @@ def has_non_empty_str(container: dict[str, Any] | None, keys: tuple[str, ...]) -
 
 
 def check_mcp_auth(mcp_auth_path: Path, *, now: float | None = None) -> dict[str, Any]:
-    if not mcp_auth_path.exists():
-        return {"status": "absent", "entries": []}
     try:
+        if not mcp_auth_path.exists():
+            return {"status": "absent", "entries": []}
         data = json.loads(mcp_auth_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError, UnicodeDecodeError):
         return {"status": "error", "error": "unreadable_or_invalid_json", "entries": []}
     if not isinstance(data, dict):
         return {"status": "error", "error": "unexpected_format", "entries": []}
@@ -199,7 +212,8 @@ def check_mcp_auth(mcp_auth_path: Path, *, now: float | None = None) -> dict[str
 
         expiry = extract_mcp_expiry(entry, tokens_dict)
         if expiry is not None and expiry < current:
-            has_issue = True
+            if not has_refresh:
+                has_issue = True
             entries.append(
                 {
                     "server": server,
@@ -280,38 +294,56 @@ def check_vercel_cli(*, timeout: float = DEFAULT_CLI_TIMEOUT) -> dict[str, Any]:
 
 
 def check_transient_timers(
-    transient_dir: Path,
+    transient_dir: Path | Sequence[Path],
     *,
     platform: str = sys.platform,
 ) -> dict[str, Any]:
     if not platform.startswith("linux"):
         return {"status": "skipped", "reason": "non-linux", "timers": []}
-    if not transient_dir.exists():
-        return {"status": "ok", "timers": []}
-    try:
-        timers = sorted(path.name for path in transient_dir.glob("*.timer") if path.is_file())
-    except OSError:
+    dirs = [transient_dir] if isinstance(transient_dir, Path) else list(transient_dir)
+    found: set[str] = set()
+    unreadable = False
+    for directory in dirs:
+        try:
+            if not directory.exists():
+                continue
+            for path in directory.glob("*.timer"):
+                if path.is_file():
+                    found.add(path.name)
+        except OSError:
+            unreadable = True
+    timers = sorted(found)
+    if timers:
+        result: dict[str, Any] = {"status": "warn", "timers": timers}
+        if unreadable:
+            result["error"] = "partial_unreadable"
+        return result
+    if unreadable:
         return {"status": "warn", "error": "unreadable", "timers": []}
-    return {
-        "status": "warn" if timers else "ok",
-        "timers": timers,
-    }
+    return {"status": "ok", "timers": []}
 
 
 def collect_report(
     *,
     agent_dir: Path,
-    transient_dir: Path,
+    transient_dir: Path | Sequence[Path],
     platform: str = sys.platform,
     cli_timeout: float = DEFAULT_CLI_TIMEOUT,
+    offline: bool = False,
     now: float | None = None,
 ) -> dict[str, Any]:
     pi_auth = check_pi_auth(agent_dir / "auth.json", now=now)
     mcp_auth = check_mcp_auth(agent_dir / "mcp-auth.json", now=now)
-    cli_checks = {
-        "gh": check_gh_cli(timeout=cli_timeout),
-        "vercel": check_vercel_cli(timeout=cli_timeout),
-    }
+    if offline:
+        cli_checks = {
+            "gh": {"status": "skipped", "reason": "offline", "account": None},
+            "vercel": {"status": "skipped", "reason": "offline", "account": None},
+        }
+    else:
+        cli_checks = {
+            "gh": check_gh_cli(timeout=cli_timeout),
+            "vercel": check_vercel_cli(timeout=cli_timeout),
+        }
     transient_timers = check_transient_timers(transient_dir, platform=platform)
 
     auth_issues = 0
@@ -329,9 +361,13 @@ def collect_report(
         auth_issues += 1
         warnings += 1
     else:
-        bad_mcp = sum(1 for entry in mcp_auth["entries"] if entry["status"] != "valid")
-        auth_issues += bad_mcp
-        warnings += bad_mcp
+        strict_bad_mcp = sum(
+            1
+            for entry in mcp_auth["entries"]
+            if entry["status"] in ("expired_no_refresh", "unauthenticated")
+        )
+        auth_issues += strict_bad_mcp
+        warnings += strict_bad_mcp
 
     for cli_result in cli_checks.values():
         if cli_result["status"] in ("unauthenticated", "error"):
@@ -386,24 +422,25 @@ def format_report_lines(report: dict[str, Any]) -> list[str]:
     else:
         entries = mcp_auth["entries"]
         valid_count = sum(1 for entry in entries if entry["status"] == "valid")
-        issues = [entry for entry in entries if entry["status"] != "valid"]
+        refreshable = [entry for entry in entries if entry["status"] == "expired_refreshable"]
+        issues = [entry for entry in entries if entry["status"] in ("expired_no_refresh", "unauthenticated")]
         if not entries:
             lines.append("PASS  MCP OAuth: mcp-auth.json has no entries")
-        elif not issues:
+        elif not issues and not refreshable:
             lines.append(f"PASS  MCP OAuth: {valid_count}/{len(entries)} entries authenticated and unexpired")
         else:
             if valid_count > 0:
                 lines.append(f"PASS  MCP OAuth: {valid_count}/{len(entries)} entries valid")
+            for entry in refreshable:
+                lines.append(
+                    f"INFO  MCP OAuth {entry['server']}: expired {entry['hours_expired']}h ago, refreshable"
+                )
             for entry in issues:
                 server = entry["server"]
                 status = entry["status"]
                 if status == "expired_no_refresh":
                     lines.append(
                         f"WARN  MCP OAuth {server}: expired {entry['hours_expired']}h ago, no refresh token"
-                    )
-                elif status == "expired_refreshable":
-                    lines.append(
-                        f"WARN  MCP OAuth {server}: expired {entry['hours_expired']}h ago, refreshable"
                     )
                 elif status == "unauthenticated":
                     lines.append(f"WARN  MCP OAuth {server}: unauthenticated (has_tokens=false)")
@@ -413,6 +450,8 @@ def format_report_lines(report: dict[str, Any]) -> list[str]:
         account = cli_result.get("account")
         if status == "absent":
             lines.append(f"SKIP  {cli_name} CLI: not installed")
+        elif status == "skipped":
+            lines.append(f"SKIP  {cli_name} CLI: skipped (--offline)")
         elif status == "authenticated":
             suffix = f" ({account})" if account else ""
             lines.append(f"PASS  {cli_name} CLI: authenticated{suffix}")
@@ -455,6 +494,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Emit machine-readable JSON without any secret values.",
     )
     parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="Skip network CLI checks (gh auth status, vercel whoami).",
+    )
+    parser.add_argument(
         "--agent-dir",
         type=Path,
         default=None,
@@ -464,7 +508,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--transient-dir",
         type=Path,
         default=None,
-        help="Override systemd transient unit directory on Linux (default: $DOTFILES_TRANSIENT_UNIT_DIR or /run/systemd/transient).",
+        help="Override systemd transient unit directory on Linux (default: $DOTFILES_TRANSIENT_UNIT_DIR, or system + user transient dirs).",
     )
     parser.add_argument(
         "--cli-timeout",
@@ -478,16 +522,19 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     agent_dir = args.agent_dir if args.agent_dir is not None else default_agent_dir()
-    transient_dir = args.transient_dir if args.transient_dir is not None else default_transient_dir()
+    transient_dirs: list[Path] = (
+        [args.transient_dir] if args.transient_dir is not None else default_transient_dirs()
+    )
 
     report = collect_report(
         agent_dir=agent_dir,
-        transient_dir=transient_dir,
+        transient_dir=transient_dirs,
         cli_timeout=args.cli_timeout,
+        offline=args.offline,
     )
 
     if args.emit_json:
-        print(json.dumps(report, indent=2, sort_keys=True))
+        print(json.dumps(report, indent=2, sort_keys=True, allow_nan=False))
     else:
         for line in format_report_lines(report):
             print(line)
