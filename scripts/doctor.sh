@@ -137,6 +137,57 @@ if [ -d "${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}" ]; then
 fi
 
 echo
+echo "-- auth & runtime readiness --"
+for rt_tool in node python3 jq git; do
+  if bash -c "command -v $rt_tool >/dev/null 2>&1"; then
+    PASS "non-interactive PATH has $rt_tool"
+  else
+    WARN "$rt_tool missing from non-interactive bash PATH"
+  fi
+done
+if [ "$(uname -s)" = Darwin ]; then
+  if have pgbench || have pg_ctl; then
+    PASS "PostgreSQL CLI tools on PATH"
+  elif [ -d /opt/homebrew/opt/libpq/bin ] || [ -d /usr/local/opt/libpq/bin ]; then
+    WARN "Homebrew libpq installed but not on PATH (add opt/libpq/bin to PATH)"
+  else
+    WARN "pgbench/pg_ctl missing on macOS (run: brew install libpq)"
+  fi
+fi
+pi_auth_file="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/auth.json"
+if [ -f "$pi_auth_file" ] && have python3; then
+  pi_auth_out="$(python3 - "$pi_auth_file" <<'PY' 2>/dev/null || true
+import json, sys, time
+try:
+    data = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(0)
+now = time.time()
+expired = []
+for provider, entry in sorted(data.items()):
+    if not isinstance(entry, dict):
+        continue
+    for key in ("expires", "expiresAt"):
+        val = entry.get(key)
+        if isinstance(val, (int, float)):
+            ts = val / 1000.0 if val > 1e12 else val
+            if ts < now:
+                hours = round((now - ts) / 3600.0, 1)
+                expired.append(f"{provider} ({hours}h ago)")
+            break
+if expired:
+    print("EXPIRED:" + ", ".join(expired))
+else:
+    print("OK")
+PY
+)"
+  case "$pi_auth_out" in
+    OK) PASS "Pi OAuth entries in auth.json are unexpired" ;;
+    EXPIRED:*) WARN "Pi OAuth expired: ${pi_auth_out#EXPIRED:} (re-auth or rely on model-fallback)" ;;
+  esac
+fi
+
+echo
 echo "-- repo buckets under \${GITHUB_REPOS_DIR:-\$HOME/github_repos} --"
 REPOS_DIR="${GITHUB_REPOS_DIR:-$HOME/github_repos}"
 if [ -d "$REPOS_DIR" ]; then

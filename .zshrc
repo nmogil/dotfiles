@@ -3,6 +3,21 @@ if [[ -r "${XDG_CACHE_HOME:-$HOME/.cache}/p10k-instant-prompt-${(%):-%n}.zsh" ]]
 fi
 
 export PATH=$HOME/bin:$HOME/.local/bin:/usr/local/bin:$PATH
+for _brew_dir in \
+  /opt/homebrew/bin \
+  /opt/homebrew/sbin \
+  /opt/homebrew/opt/postgresql@17/bin \
+  /opt/homebrew/opt/postgresql@16/bin \
+  /opt/homebrew/opt/libpq/bin \
+  /usr/local/opt/postgresql@17/bin \
+  /usr/local/opt/postgresql@16/bin \
+  /usr/local/opt/libpq/bin; do
+  [[ -d "$_brew_dir" ]] && case ":$PATH:" in
+    *":$_brew_dir:"*) ;;
+    *) export PATH="$_brew_dir:$PATH" ;;
+  esac
+done
+unset _brew_dir
 
 export ZSH="$HOME/.oh-my-zsh"
 
